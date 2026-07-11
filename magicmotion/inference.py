@@ -18,7 +18,7 @@ import os
 import pandas as pd
 import torch
 from args import get_args
-from device_utils import get_device
+from device_utils import get_device, pick_dtype, place_pipeline
 from diffusers.models import AutoencoderKLCogVideoX
 from diffusers.schedulers import CogVideoXDPMScheduler
 from diffusers.utils import export_to_video, load_image, load_video
@@ -33,34 +33,24 @@ def main(args):
     device = get_device()
     print(f"[ MagicMotion ] Using device: {device}")
 
-    # Load weights directly in the target dtype. Loading fp32 and casting later
-    # strands the fp32 copies in the MPS caching allocator (~tens of GB of ghost
-    # memory) and triggers spurious out-of-memory during VAE encode.
-    compute_dtype = (
-        torch.bfloat16
-        if "5b" in args.pretrained_model_name_or_path.lower()
-        else torch.float16
-    )
+    # Load weights directly in the target dtype (see device_utils.pick_dtype:
+    # fp32-then-cast strands ghost fp32 copies in the MPS allocator and OOMs the encode).
+    dtype = pick_dtype(args.pretrained_model_name_or_path)
 
     tokenizer = T5Tokenizer.from_pretrained(
         "THUDM/CogVideoX-5b-I2V", subfolder="tokenizer"
     )
     # Kept on CPU here; the offload strategy below places each model on the device.
     text_encoder = T5EncoderModel.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="text_encoder", torch_dtype=compute_dtype
+        "THUDM/CogVideoX-5b-I2V", subfolder="text_encoder", torch_dtype=dtype
     )
     vae = AutoencoderKLCogVideoX.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="vae", torch_dtype=compute_dtype
-    )
-    load_dtype = (
-        torch.bfloat16
-        if "5b" in args.pretrained_model_name_or_path.lower()
-        else torch.float16
+        "THUDM/CogVideoX-5b-I2V", subfolder="vae", torch_dtype=dtype
     )
     transformer = MagicMotionTransformer3DModel.from_pretrained(
         args.pretrained_model_name_or_path,
         subfolder="transformer",
-        torch_dtype=load_dtype,
+        torch_dtype=dtype,
         revision=args.revision,
         variant=args.variant,
         use_perception_head=args.use_perception_head,
@@ -125,36 +115,8 @@ def main(args):
     num_frames = 49
     fps = 8
 
-    # 3. Device placement / memory strategy. CogVideoX-5b is fixed at 480x720x49 and
-    # is memory-marginal on a 64GB unified-memory Mac, so pick per environment:
-    #  - MAGICMOTION_NO_OFFLOAD=1: everything resident (pipe.to). Fastest, but the
-    #    VAE encode + denoising step overflow 64GB unless little else is running.
-    #  - MAGICMOTION_CPU_OFFLOAD=1 or CUDA: sequential (layer-by-layer) offload —
-    #    lowest peak, the ~24GB-VRAM path; thrashes on MPS.
-    #  - MPS / CPU default: model (module-level) offload — the reliable Mac path; the
-    #    VAE encode runs with the transformer parked, the transformer stays resident
-    #    through the loop. Slow on unified memory (offload duplicates into one RAM pool)
-    #    but it completes where the resident path OOMs.
-    if os.environ.get("MAGICMOTION_NO_OFFLOAD") == "1":
-        pipe.to(device)
-    elif device.type == "cuda" or os.environ.get("MAGICMOTION_CPU_OFFLOAD") == "1":
-        pipe.enable_sequential_cpu_offload(device=device)
-    else:
-        pipe.enable_model_cpu_offload(device=device)
-    pipe.vae.enable_slicing()
-    # Default tiles keep the 49-frame VAE encode within the resident-memory budget once
-    # the fp32 checkpoints are freed. (Don't shrink these blindly — tiles small enough to
-    # downsample below the 3x3 conv kernel crash the encoder.)
-    pipe.vae.enable_tiling()
-
-    # Reclaim cached-but-freed blocks left over from loading/casting before the
-    # memory-heavy VAE encode. On MPS this is what keeps peak allocation under the
-    # unified-memory watermark; harmless elsewhere.
-    gc.collect()
-    if device.type == "mps":
-        torch.mps.empty_cache()
-    elif device.type == "cuda":
-        torch.cuda.empty_cache()
+    # 3. Device placement / memory strategy (see device_utils.place_pipeline).
+    place_pipeline(pipe, device)
 
     # Run inference
     if args.validation_args_csv and args.num_validation_videos > 0:

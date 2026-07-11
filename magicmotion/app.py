@@ -27,7 +27,7 @@ from models.trajectory_controlnet import TrajectoryControlnet
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
 from pipelines.pipeline_magicmotion import MagicMotionPipeline
 from transformers import T5EncoderModel, T5Tokenizer
-from device_utils import get_device
+from device_utils import get_device, pick_dtype, place_pipeline
 from args import get_args
 from diffusers.utils import export_to_video, load_image, load_video
 
@@ -456,34 +456,24 @@ def load_pipe(args):
     device = get_device()
     print(f"[ MagicMotion ] Using device: {device}")
 
-    # Load weights directly in the target dtype. Loading fp32 and casting later
-    # strands the fp32 copies in the MPS caching allocator (~tens of GB of ghost
-    # memory) and triggers spurious out-of-memory during VAE encode.
-    compute_dtype = (
-        torch.bfloat16
-        if "5b" in args.pretrained_model_name_or_path.lower()
-        else torch.float16
-    )
+    # Load weights directly in the target dtype (see device_utils.pick_dtype:
+    # fp32-then-cast strands ghost fp32 copies in the MPS allocator and OOMs the encode).
+    dtype = pick_dtype(args.pretrained_model_name_or_path)
 
     tokenizer = T5Tokenizer.from_pretrained(
         "THUDM/CogVideoX-5b-I2V", subfolder="tokenizer"
     )
     # Kept on CPU here; the offload strategy below places each model on the device.
     text_encoder = T5EncoderModel.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="text_encoder", torch_dtype=compute_dtype
+        "THUDM/CogVideoX-5b-I2V", subfolder="text_encoder", torch_dtype=dtype
     )
     vae = AutoencoderKLCogVideoX.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="vae", torch_dtype=compute_dtype
-    )
-    load_dtype = (
-        torch.bfloat16
-        if "5b" in args.pretrained_model_name_or_path.lower()
-        else torch.float16
+        "THUDM/CogVideoX-5b-I2V", subfolder="vae", torch_dtype=dtype
     )
     transformer = MagicMotionTransformer3DModel.from_pretrained(
         args.pretrained_model_name_or_path,
         subfolder="transformer",
-        torch_dtype=load_dtype,
+        torch_dtype=dtype,
         revision=args.revision,
         variant=args.variant,
         use_perception_head=args.use_perception_head,
@@ -545,27 +535,8 @@ def load_pipe(args):
         scheduler=scheduler,
     ).to(torch.bfloat16)
 
-    # 3. Device placement / memory strategy (mirrors inference.py). CogVideoX-5b is
-    # fixed at 480x720x49 and memory-marginal on a 64GB unified-memory Mac:
-    #  - MAGICMOTION_NO_OFFLOAD=1: everything resident (fastest, needs the memory).
-    #  - CUDA or MAGICMOTION_CPU_OFFLOAD=1: sequential CPU offload (lowest peak; thrashes on MPS).
-    #  - MPS / CPU default: model (module-level) CPU offload — the reliable Mac path.
-    if os.environ.get("MAGICMOTION_NO_OFFLOAD") == "1":
-        pipe.to(device)
-    elif device.type == "cuda" or os.environ.get("MAGICMOTION_CPU_OFFLOAD") == "1":
-        pipe.enable_sequential_cpu_offload(device=device)
-    else:
-        pipe.enable_model_cpu_offload(device=device)
-    pipe.vae.enable_slicing()
-    pipe.vae.enable_tiling()
-
-    # Reclaim cached-but-freed blocks left over from loading/casting before the first
-    # (memory-heavy) generation. On MPS this keeps peak allocation under the watermark.
-    gc.collect()
-    if device.type == "mps":
-        torch.mps.empty_cache()
-    elif device.type == "cuda":
-        torch.cuda.empty_cache()
+    # 3. Device placement / memory strategy (see device_utils.place_pipeline).
+    place_pipeline(pipe, device)
 
 
 def add_provided_example(example_name):
