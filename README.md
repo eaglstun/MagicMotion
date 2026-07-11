@@ -1,7 +1,7 @@
 <img src="assets/teaser2.webp" width="100%" alt="Teaser Image">
 <br>
-<a href="https://arxiv.org/pdf/2503.16421"><img src="https://img.shields.io/static/v1?label=Paper&message=2503.16421&color=red&logo=arxiv"></a>
-<a href="https://quanhaol.github.io/magicmotion-site/"><img src="https://img.shields.io/static/v1?label=Project&message=Page&color=green&logo=github-pages"></a>
+<a href="https://arxiv.org/pdf/2503.16421"><img src="https://img.shields.io/static/v1?label=Paper&message=2503.16421&color=red&logo=arxiv" alt="Paper"></a>
+<a href="https://quanhaol.github.io/magicmotion-site/"><img src="https://img.shields.io/static/v1?label=Project&message=Page&color=green&logo=github-pages" alt="Project Page"></a>
 <a href="https://huggingface.co/quanhaol/MagicMotion"><img src="https://img.shields.io/badge/🤗_HuggingFace-Model-ffbd45.svg" alt="HuggingFace"></a>
 <a href="https://huggingface.co/datasets/quanhaol/MagicData"><img src="https://img.shields.io/badge/🤗_HuggingFace-Dataset-ffbd45.svg" alt="HuggingFace"></a>
 <a href="https://huggingface.co/datasets/quanhaol/MagicBench"><img src="https://img.shields.io/badge/🤗_HuggingFace-Benchmark-ffbd45.svg" alt="HuggingFace"></a>
@@ -9,8 +9,7 @@
 > **MagicMotion: Controllable Video Generation with Dense-to-Sparse Trajectory Guidance**
 > <br>
 > [Quanhao Li\*](https://github.com/quanhaol), [Zhen Xing\*](https://chenhsing.github.io/), [Rui Wang](https://scholar.google.com/citations?user=116smmsAAAAJ&hl=en), [Hui Zhang](https://huizhang0812.github.io/), [Qi Dai](https://daiqi1989.github.io/), and [Zuxuan Wu](https://zxwu.azurewebsites.net/)
-> <br>
-\* equal contribution
+> <br> \* equal contribution
 
 ## 💡 Abstract
 
@@ -23,10 +22,11 @@ Furthermore, we present **MagicData**, a large-scale trajectory-controlled video
 We also introduce **MagicBench**, a comprehensive benchmark that assesses both video quality and trajectory control accuracy across different numbers of objects.
 Extensive experiments demonstrate that MagicMotion outperforms previous methods across various metrics.
 
-
 <img src="assets/teaser.webp" width="100%" alt="Teaser Image">
 
 ## 📣 Updates
+
+- `2026/07/10` 🍎🍎Added **Apple Silicon (MPS)** and CPU inference support — MagicMotion now runs on Mac. See [Apple Silicon (MPS) / CPU](#apple-silicon-mps--cpu).
 - `2026/02/11` 🔥🔥MagicBench has been released [`here`](https://huggingface.co/datasets/quanhaol/MagicBench).
 - `2025/07/28` 🔥🔥MagicData has been released [`here`](https://huggingface.co/datasets/quanhaol/MagicData). Welcome to use our dataset!
 - `2025/06/26` 🔥🔥MagicMotion has been accepted by ICCV2025!🎉🎉🎉
@@ -46,6 +46,7 @@ Extensive experiments demonstrate that MagicMotion outperforms previous methods 
   - [Download Links](#download-links)
 - [🔄 Inference](#-inference)
   - [Scripts](#scripts)
+  - [Apple Silicon (MPS) / CPU](#apple-silicon-mps--cpu)
 - [🖥️ Gradio Demo](#️-gradio-demo)
 - [🤝 Acknowledgements](#-acknowledgements)
 - [📚 Contact](#-contact)
@@ -83,7 +84,7 @@ pip install git+https://github.com/huggingface/image_gen_aux
 
 ### Folder Structure
 
-```
+```text
 MagicMotion
 └── ckpts
     ├── stage1
@@ -104,17 +105,19 @@ HF_HUB_ENABLE_HF_TRANSFER=1 huggingface-cli download quanhaol/MagicMotion --loca
 ```
 
 ## 🔄 Inference
-Inference requires **only 23GB of GPU memory** (tested on a single 24GB NVIDIA GeForce RTX 4090 GPU).  
-If you have sufficient GPU memory, you can modify `magicmotion/inference.py` to improve runtime performance:
 
-```python
-# Optimized setting (for GPUs with sufficient memory)
-pipe.to("cuda")
-# pipe.enable_sequential_cpu_offload()
+Inference requires **only 23GB of GPU memory** (tested on a single 24GB NVIDIA GeForce RTX 4090 GPU).
+If you have sufficient GPU memory, keep everything resident instead of offloading to improve runtime performance:
+
+```bash
+# Optimized setting (for GPUs with enough memory): everything resident, no offload
+MAGICMOTION_NO_OFFLOAD=1 bash magicmotion/scripts/inference/inference_mask.sh
 ```
+
 > **Note**: Using the optimized setting can reduce runtime by up to 2x.
 
 ### Scripts
+
 ```bash
 # Demo inference script of each stage (Input Image & Trajectory already provided)
 bash magicmotion/scripts/inference/inference_mask.sh
@@ -130,6 +133,31 @@ python trajectory_construction/plan_sparse_box.py
 python first_frame_generation/t2i_flux.py
 python first_frame_generation/edit_image_flux.py
 ```
+
+### Apple Silicon (MPS) / CPU
+
+Inference also runs on **Apple Silicon (MPS)** and **CPU** — the device is selected at runtime (`CUDA > MPS > CPU`), overridable with `MAGICMOTION_DEVICE`. CogVideoX-5b is fixed at 480×720×49 and is memory-marginal on a 64GB unified-memory Mac, so behavior is tunable via environment variables:
+
+| Variable                          | Effect                                                            |
+| --------------------------------- | ----------------------------------------------------------------- |
+| `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
+| `MAGICMOTION_STEPS`               | Denoising steps (default `50`; fewer = faster / rougher).         |
+| `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
+| `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
+| `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |
+
+On a Mac the reliable path is to **denoise on MPS but decode on CPU** — the VAE decode is the heaviest op and often exceeds the MPS memory watermark even when denoising fits. Save the latents, then decode in a lean VAE-only process:
+
+```bash
+# 1. Denoise on MPS, persisting the finished latents just before decode
+MAGICMOTION_SAVE_LATENTS=samples/latents.pt bash magicmotion/scripts/inference/inference_mask.sh
+
+# 2. Recover the video by decoding the saved latents on CPU (fp32, no MPS watermark)
+MAGICMOTION_DEVICE=cpu python magicmotion/decode_saved_latents.py samples/latents.pt samples/out.mp4 8
+```
+
+> **Note**: A full 50-step render is slow on Mac (hours on 64GB; much faster with other apps closed, or on 128GB where `MAGICMOTION_NO_OFFLOAD=1` fits and runs resident). Lower `MAGICMOTION_STEPS` for quick previews.
+
 ## 🖥️ Gradio Demo
 
 Usage:
@@ -137,6 +165,7 @@ Usage:
 ```bash
 bash magicmotion/scripts/app/app.sh
 ```
+
 <img src="assets/images/gradio/1.png" alt="Gradio Demo 1" style="width: 60%; border: 1px solid #ddd; border-radius: 4px; padding: 5px;"> <img src="assets/images/gradio/2.png" alt="Gradio Demo 2" style="width: 60%; border: 1px solid #ddd; border-radius: 4px; padding: 5px;">
 
 ## 🤝 Acknowledgements
@@ -153,7 +182,7 @@ Special thanks to the contributors of these libraries for their hard work and de
 
 If you have any suggestions or find our work helpful, feel free to contact us
 
-Email: liqh24@m.fudan.edu.cn or zhenxingfd@gmail.com
+Email: <liqh24@m.fudan.edu.cn> or <zhenxingfd@gmail.com>
 
 If you find our work useful, <b>please consider giving a star to this github repository and citing it</b>:
 

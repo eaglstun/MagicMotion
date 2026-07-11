@@ -20,12 +20,15 @@ from diffusers.utils import export_to_video
 from diffusers.video_processor import VideoProcessor
 
 
-def main():
-    latents_path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/mm_latents.pt"
-    output_path = sys.argv[2] if len(sys.argv) > 2 else "samples/decoded.mp4"
-    fps = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+def decode_latents_file(latents_path, output_path, fps=8, device=None):
+    """Load a VAE only and decode persisted latents into a video file.
 
-    device = get_device()
+    Reusable by both the CLI and callers that need to recover from a failed
+    in-pipeline decode (e.g. the Gradio app) without re-running the denoising loop.
+    Pass ``device`` to force one (e.g. torch.device("cpu")); otherwise it is picked
+    by ``get_device()``.
+    """
+    device = device or get_device()
     # bf16 conv on CPU is emulated and extremely slow; use float32 there. GPUs keep bf16.
     dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
     print(f"[ decode ] device={device} dtype={dtype}  latents={latents_path}  -> {output_path}")
@@ -51,6 +54,14 @@ def main():
     video = video_processor.postprocess_video(video=frames, output_type="np")
     export_to_video(video[0], output_path, fps=fps)
     print(f"[ decode ] wrote {output_path}")
+    return output_path
+
+
+def main():
+    latents_path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/mm_latents.pt"
+    output_path = sys.argv[2] if len(sys.argv) > 2 else "samples/decoded.mp4"
+    fps = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+    decode_latents_file(latents_path, output_path, fps=fps)
 
 
 if __name__ == "__main__":

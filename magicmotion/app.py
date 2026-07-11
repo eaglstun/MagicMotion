@@ -411,15 +411,41 @@ def model_run(prompt, seed, fps=8, num_frames=49, weight=1.0):
         "trajectory_maps": load_video(traj_video_path),
         "controlnet_weights": float(weight),
     }
-    print("Generating:", prompt)
-    video_generate = pipe(
-        **pipeline_args,
-        num_frames=num_frames,
-        generator=torch.Generator().manual_seed(seed),
-        output_type="np",
-    ).frames[0]
+    # Denoising steps: fewer = faster/rougher. Override with MAGICMOTION_STEPS.
+    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
 
-    export_to_video(video_generate, output_path, fps=fps)
+    # Persist the finished latents just before the (memory-heavy) VAE decode so a
+    # decode OOM on MPS can be recovered on CPU without re-running the denoising loop.
+    # Clear any stale file first so its presence after a failure reliably means
+    # "denoising finished this run" (the pipeline writes it only post-denoise).
+    latents_path = os.path.join(tempfile.gettempdir(), "magicmotion_app_latents.pt")
+    os.environ["MAGICMOTION_SAVE_LATENTS"] = latents_path
+    if os.path.exists(latents_path):
+        os.remove(latents_path)
+
+    print("Generating:", prompt)
+    try:
+        video_generate = pipe(
+            **pipeline_args,
+            num_frames=num_frames,
+            num_inference_steps=num_inference_steps,
+            generator=torch.Generator().manual_seed(seed),
+            output_type="np",
+        ).frames[0]
+        export_to_video(video_generate, output_path, fps=fps)
+    except RuntimeError as e:
+        # The VAE decode is the heaviest op and OOMs on MPS even when denoising fits.
+        # If latents were saved (denoising finished), recover with a lean CPU decode;
+        # otherwise the OOM was during denoising and can't be recovered here.
+        if "out of memory" not in str(e).lower() or not os.path.exists(latents_path):
+            raise
+        print(f"[ app ] in-pipeline decode failed ({e}); recovering via CPU decode of saved latents")
+        gc.collect()
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        from decode_saved_latents import decode_latents_file
+
+        decode_latents_file(latents_path, output_path, fps=fps, device=torch.device("cpu"))
 
     return output_path
 
@@ -429,15 +455,26 @@ def load_pipe(args):
     global model_config
     device = get_device()
     print(f"[ MagicMotion ] Using device: {device}")
+
+    # Load weights directly in the target dtype. Loading fp32 and casting later
+    # strands the fp32 copies in the MPS caching allocator (~tens of GB of ghost
+    # memory) and triggers spurious out-of-memory during VAE encode.
+    compute_dtype = (
+        torch.bfloat16
+        if "5b" in args.pretrained_model_name_or_path.lower()
+        else torch.float16
+    )
+
     tokenizer = T5Tokenizer.from_pretrained(
         "THUDM/CogVideoX-5b-I2V", subfolder="tokenizer"
     )
+    # Kept on CPU here; the offload strategy below places each model on the device.
     text_encoder = T5EncoderModel.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="text_encoder"
-    ).to(device)
+        "THUDM/CogVideoX-5b-I2V", subfolder="text_encoder", torch_dtype=compute_dtype
+    )
     vae = AutoencoderKLCogVideoX.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="vae"
-    ).to(device)
+        "THUDM/CogVideoX-5b-I2V", subfolder="vae", torch_dtype=compute_dtype
+    )
     load_dtype = (
         torch.bfloat16
         if "5b" in args.pretrained_model_name_or_path.lower()
@@ -464,6 +501,9 @@ def load_pipe(args):
         print(
             f"[ Weights from pretrained perception_head was loaded into transformer ] [M: {len(m)} | U: {len(u)}]"
         )
+        # release the fp32 checkpoint tensors (already copied into the module)
+        del ckpt, perception_head_state_dict
+        gc.collect()
     model_config = (
         transformer.module.config
         if hasattr(transformer, "module")
@@ -488,6 +528,10 @@ def load_pipe(args):
     print(
         f"[ Weights from pretrained controlnet was loaded into controlnet ] [M: {len(m)} | U: {len(u)}]"
     )
+    # release the ~12GB fp32 checkpoint tensors (already copied into the controlnet);
+    # left dangling they force the whole run into swap on a 64GB unified-memory Mac.
+    del ckpt, controlnet_state_dict
+    gc.collect()
 
     scheduler = CogVideoXDPMScheduler.from_pretrained(
         "THUDM/CogVideoX-5b-I2V", subfolder="scheduler"
@@ -501,14 +545,27 @@ def load_pipe(args):
         scheduler=scheduler,
     ).to(torch.bfloat16)
 
-    # 3. Device placement. Move the whole pipeline onto the selected device (CUDA/MPS/CPU).
-    # Force sequential CPU offload anywhere with MAGICMOTION_CPU_OFFLOAD=1 for tight memory.
-    if os.environ.get("MAGICMOTION_CPU_OFFLOAD") == "1":
+    # 3. Device placement / memory strategy (mirrors inference.py). CogVideoX-5b is
+    # fixed at 480x720x49 and memory-marginal on a 64GB unified-memory Mac:
+    #  - MAGICMOTION_NO_OFFLOAD=1: everything resident (fastest, needs the memory).
+    #  - CUDA or MAGICMOTION_CPU_OFFLOAD=1: sequential CPU offload (lowest peak; thrashes on MPS).
+    #  - MPS / CPU default: model (module-level) CPU offload — the reliable Mac path.
+    if os.environ.get("MAGICMOTION_NO_OFFLOAD") == "1":
+        pipe.to(device)
+    elif device.type == "cuda" or os.environ.get("MAGICMOTION_CPU_OFFLOAD") == "1":
         pipe.enable_sequential_cpu_offload(device=device)
     else:
-        pipe.to(device)
+        pipe.enable_model_cpu_offload(device=device)
     pipe.vae.enable_slicing()
     pipe.vae.enable_tiling()
+
+    # Reclaim cached-but-freed blocks left over from loading/casting before the first
+    # (memory-heavy) generation. On MPS this keeps peak allocation under the watermark.
+    gc.collect()
+    if device.type == "mps":
+        torch.mps.empty_cache()
+    elif device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def add_provided_example(example_name):
