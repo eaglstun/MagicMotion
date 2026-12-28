@@ -182,12 +182,19 @@ In a two-step stage 2 render with streaming enabled, full attention took 330 sec
 
 Run `.venv/bin/python tests/benchmark_mps_attention.py` with the stage 2 checkpoint installed to repeat the benchmark. It uses synthetic inputs, checks that full attention matches Diffusers exactly and times eight calls per setting.
 
+**Feed-forward layers on the M4 Max.** The editor and CLI use Metal for both feed-forward projections in ControlNet and the transformer. The first projection applies the GELU activation before writing its output, saving a large intermediate tensor. At startup, both projections must match PyTorch exactly on a test input. Other GPUs, unsupported shapes and failed checks keep the standard Diffusers layers.
+
+On a 64 GB M4 Max, median feed-forward layer time fell from 484 ms to 456 ms across eight calls per setting. Run `.venv/bin/python tests/benchmark_mps_feed_forward.py` with the stage 2 checkpoint installed to repeat the test. It uses synthetic input, checks that both kernels ran and compares the output with Diffusers.
+
+In two pairs of two-step stage 2 renders, the highest sampled MPS driver allocation fell from 31.4 GB to 30.0 GB both times. All four latent tensors matched byte for byte. Time savings varied with run order. Metal saved 42 seconds in the first pair and less than a second when we reversed the order. These timings include model loading through latent export and exclude video decoding.
+
 | Variable                          | Effect                                                            |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
 | `MAGICMOTION_STEPS`               | CLI step count and editor slider default (normally `50`).          |
 | `MAGICMOTION_STREAM_CONTROL`      | Use `1` to force MPS streaming or `0` for the original offload order. Explicit offload flags take priority. |
 | `MAGICMOTION_MPS_ATTENTION`       | Use `1` for full attention (default), `windowed` for an approximate preview or `0` for standard Diffusers attention. |
+| `MAGICMOTION_MPS_FF`              | Set to `0` to disable Metal feed-forward acceleration independently of attention. |
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |
