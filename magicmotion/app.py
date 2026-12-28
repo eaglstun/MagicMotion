@@ -1,32 +1,22 @@
-import argparse
-import gc
 import os
-import tempfile
-import threading
-import time
 import pandas as pd
 import cv2
 import gradio as gr
 import imageio
 import numpy as np
 import torch
-from PIL import Image, ImageDraw
+from PIL import Image
 import shutil
 import sys
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(current_dir, ".."))
-sys.path.append(project_root)
-from trajectory_construction.Grounded_SAM2.sam2.build_sam import build_sam2
-from trajectory_construction.Grounded_SAM2.sam2.sam2_image_predictor import (
-    SAM2ImagePredictor,
-)
-from diffusers.models import AutoencoderKLCogVideoX
-from diffusers.schedulers import CogVideoXDPMScheduler
-from models.trajectory_controlnet import TrajectoryControlnet
-from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
-from pipelines.pipeline_magicmotion import MagicMotionPipeline
-from transformers import T5EncoderModel, T5Tokenizer
+# SAM's Hydra config and internal imports use top-level sam2 and sam2_configs.
+sys.path.insert(0, os.path.join(project_root, "trajectory_construction", "Grounded_SAM2"))
+from sam2.build_sam import build_sam2
+from sam2.sam2_image_predictor import SAM2ImagePredictor
+from device_utils import get_device, reclaim_memory
+from inference import load_pipeline
 from args import get_args
 from diffusers.utils import export_to_video, load_image, load_video
 
@@ -73,21 +63,30 @@ article = r"""
 }
 ```
 """
-# init sam image predictor
-sam2_checkpoint = (
-    "trajectory_construction/Grounded_SAM2/checkpoints/sam2_hiera_large.pt"
-)
-model_cfg = "sam2_hiera_l.yaml"
-sam2_image_model = build_sam2(model_cfg, sam2_checkpoint)
-predictor = SAM2ImagePredictor(sam2_image_model)
+# Load on first use so the editor and bundled examples can start independently.
+pipe = None
+predictor = None
+
+
+def get_predictor():
+    global predictor
+    if predictor is None:
+        checkpoint = "ckpts/sam2/sam2_hiera_large.pt"
+        if not os.path.isfile(checkpoint):
+            checkpoint = "trajectory_construction/Grounded_SAM2/checkpoints/sam2_hiera_large.pt"
+        model = build_sam2("sam2_hiera_l.yaml", checkpoint, device=get_device())
+        predictor = SAM2ImagePredictor(model)
+    return predictor
+
+
 SAM_labels = []
 color_list = []
 masks_selected = []
 masks_selected_tmp = None
-first_frame_path = "tmp/first_frame.png"
-mask_image_path = "tmp/mask_image.png"
-traj_video_path = "tmp/traj_video.mp4"
-output_path = "tmp/output.mp4"
+first_frame_path = "samples/app/first_frame.png"
+mask_image_path = "samples/app/mask_image.png"
+traj_video_path = "samples/app/traj_video.mp4"
+output_path = "samples/app/output.mp4"
 for i in range(20):
     color = np.concatenate([np.random.random(4) * 255], axis=0).astype(int)
     if color[-1] < 150:
@@ -99,7 +98,7 @@ mask_colors = []
 def preprocess_first_frame(image, width=720, height=480):
     if not os.path.exists(first_frame_path):
         os.makedirs(os.path.dirname(first_frame_path), exist_ok=True)
-    image_pil = Image.open(image.name)
+    image_pil = Image.open(image).convert("RGB")
     image_pil = image_pil.resize((width, height), Image.BILINEAR)
     image_pil.save(first_frame_path)
     print(f"Saved first frame to {first_frame_path}")
@@ -111,11 +110,13 @@ def preprocess_first_frame(image, width=720, height=480):
     masks_selected = []
     global masks_selected_tmp
     masks_selected_tmp = None
-    return first_frame_path, gr.State([])
+    return first_frame_path, []
 
 
 def image_click(click_points, segment_flag, foreground_flag, evt: gr.SelectData):
-    click_points.value[-1].append(evt.index)
+    if not click_points:
+        raise gr.Error("Select an area with SAM first.")
+    click_points[-1].append(evt.index)
     # Segment Main Objects
     if segment_flag == 1:
         print("Segment Main Objects...")
@@ -123,10 +124,11 @@ def image_click(click_points, segment_flag, foreground_flag, evt: gr.SelectData)
         w, h = transparent_background.size
         image = cv2.imread(first_frame_path)
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        predictor = get_predictor()
         predictor.set_image(image)
 
         input_point = []
-        for point in click_points.value[-1]:
+        for point in click_points[-1]:
             input_point.append([point[0], point[1]])
         input_point = np.array(input_point)
         print(input_point)
@@ -198,7 +200,7 @@ def image_click(click_points, segment_flag, foreground_flag, evt: gr.SelectData)
                 mask[1].reshape(h, w, 1) * color.reshape(1, 1, -1) + transparent_layer
             )
 
-        for idx, track in enumerate(click_points.value):
+        for idx, track in enumerate(click_points):
             mask = np.zeros((h, w, 3))
             color = color_list[idx + 1]
             transparent_layer = (
@@ -248,52 +250,16 @@ def image_click(click_points, segment_flag, foreground_flag, evt: gr.SelectData)
 def start_segment(click_points):
     global SAM_labels
     SAM_labels = []
-    click_points.value.append([])
+    click_points.append([])
     return click_points, 1
 
 
 def start_traj(click_points):
-    click_points.value[-1] = []
+    if not click_points or masks_selected_tmp is None:
+        raise gr.Error("Click on the start frame to select an object first.")
+    click_points[-1] = []
     masks_selected.append(masks_selected_tmp)
     return click_points, 0
-
-
-def process_points(points, frames=49):
-    defualt_points = [[128, 128]] * frames
-
-    if len(points) < 2:
-        return defualt_points
-
-    elif len(points) >= frames:
-        skip = len(points) // frames
-        return points[::skip][: frames - 1] + points[-1:]
-    else:
-        insert_num = frames - len(points)
-        insert_num_dict = {}
-        interval = len(points) - 1
-        n = insert_num // interval
-        m = insert_num % interval
-        for i in range(interval):
-            insert_num_dict[i] = n
-        for i in range(m):
-            insert_num_dict[i] += 1
-
-        res = []
-        for i in range(interval):
-            insert_points = []
-            x0, y0 = points[i]
-            x1, y1 = points[i + 1]
-
-            delta_x = x1 - x0
-            delta_y = y1 - y0
-            for j in range(insert_num_dict[i]):
-                x = x0 + (j + 1) / (insert_num_dict[i] + 1) * delta_x
-                y = y0 + (j + 1) / (insert_num_dict[i] + 1) * delta_y
-                insert_points.append([int(x), int(y)])
-
-            res += points[i : i + 1] + insert_points
-        res += points[-1:]
-        return res
 
 
 def process_points(points, frames=49):
@@ -342,7 +308,7 @@ def fn_vis_traj(traj_list, num_frames=49):
     boxes = {}
     transformations = {}
 
-    for idx, traj in enumerate(traj_list.value):
+    for idx, traj in enumerate(traj_list):
         color = np.array(mask_colors[idx], dtype=np.uint8)
         mask = cv2.inRange(mask_image, color, color)
         x, y, w, h = cv2.boundingRect(mask)
@@ -393,9 +359,13 @@ def fn_vis_traj(traj_list, num_frames=49):
 
 
 def model_run(prompt, seed, fps=8, num_frames=49, weight=1.0):
-    global model_args
-    global pipe
-    global model_config
+    global pipe, predictor
+    if not os.path.isfile(traj_video_path):
+        raise gr.Error('Visualize a trajectory or load an example first.')
+    if pipe is None:
+        predictor = None
+        reclaim_memory(get_device())
+        pipe = load_pipeline(model_args)
 
     if not os.path.exists(os.path.dirname(output_path)):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -406,106 +376,48 @@ def model_run(prompt, seed, fps=8, num_frames=49, weight=1.0):
         "use_dynamic_cfg": model_args.use_dynamic_cfg,
         "height": 480,
         "width": 720,
-        "max_sequence_length": model_config.max_text_seq_length,
+        "max_sequence_length": pipe.transformer.config.max_text_seq_length,
         "trajectory_maps": load_video(traj_video_path),
         "controlnet_weights": float(weight),
     }
+    # Denoising steps: fewer = faster/rougher. Override with MAGICMOTION_STEPS.
+    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
+
     print("Generating:", prompt)
-    video_generate = pipe(
-        **pipeline_args,
-        num_frames=num_frames,
-        generator=torch.Generator().manual_seed(seed),
-        output_type="np",
-    ).frames[0]
+    device = get_device()
+    separate_decode = device.type == "mps"
+    try:
+        result = pipe(
+            **pipeline_args,
+            num_frames=num_frames,
+            num_inference_steps=num_inference_steps,
+            generator=torch.Generator().manual_seed(seed),
+            output_type="latent" if separate_decode else "np",
+        )
+    finally:
+        if separate_decode:
+            # Free the denoising models before decoding on unified memory.
+            pipe = None
+            reclaim_memory(device)
 
-    export_to_video(video_generate, output_path, fps=fps)
+    if separate_decode:
+        from decode_saved_latents import decode_latents_file
 
+        latents_path = f"samples/app/latents_{num_inference_steps}steps.pt"
+        torch.save(result.frames.cpu(), latents_path)
+        try:
+            decode_latents_file(latents_path, output_path, fps=fps, device=device)
+        except RuntimeError as error:
+            if "out of memory" not in str(error).lower():
+                raise
+            print("[ app ] MPS decode ran out of memory, retrying on CPU")
+        else:
+            return output_path
+        reclaim_memory(device)
+        decode_latents_file(latents_path, output_path, fps=fps, device=torch.device("cpu"))
+    else:
+        export_to_video(result.frames[0], output_path, fps=fps)
     return output_path
-
-
-def load_pipe(args):
-    global pipe
-    global model_config
-    tokenizer = T5Tokenizer.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="tokenizer"
-    )
-    text_encoder = T5EncoderModel.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="text_encoder"
-    ).cuda()
-    vae = AutoencoderKLCogVideoX.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="vae"
-    ).cuda()
-    load_dtype = (
-        torch.bfloat16
-        if "5b" in args.pretrained_model_name_or_path.lower()
-        else torch.float16
-    )
-    transformer = MagicMotionTransformer3DModel.from_pretrained(
-        args.pretrained_model_name_or_path,
-        subfolder="transformer",
-        torch_dtype=load_dtype,
-        revision=args.revision,
-        variant=args.variant,
-        use_perception_head=args.use_perception_head,
-    )
-    if os.path.exists(args.pretrained_perception_head_path):
-        ckpt = torch.load(
-            args.pretrained_perception_head_path, map_location="cpu", weights_only=False
-        )
-        perception_head_state_dict = {}
-        for name, params in ckpt["state_dict"].items():
-            perception_head_state_dict[name] = params
-        m, u = transformer.perception_head.load_state_dict(
-            perception_head_state_dict, strict=False
-        )
-        print(
-            f"[ Weights from pretrained perception_head was loaded into transformer ] [M: {len(m)} | U: {len(u)}]"
-        )
-    model_config = (
-        transformer.module.config
-        if hasattr(transformer, "module")
-        else transformer.config
-    )
-    controlnet_config = {}
-    for k, v in model_config.items():
-        if "use_perception_head" not in k:
-            controlnet_config[k] = v
-    controlnet = TrajectoryControlnet(
-        **controlnet_config,
-    )
-
-    assert args.pretrained_controlnet_path is not None
-    ckpt = torch.load(
-        args.pretrained_controlnet_path, map_location="cpu", weights_only=False
-    )
-    controlnet_state_dict = {}
-    for name, params in ckpt["state_dict"].items():
-        controlnet_state_dict[name] = params
-    m, u = controlnet.load_state_dict(controlnet_state_dict, strict=False)
-    print(
-        f"[ Weights from pretrained controlnet was loaded into controlnet ] [M: {len(m)} | U: {len(u)}]"
-    )
-
-    scheduler = CogVideoXDPMScheduler.from_pretrained(
-        "THUDM/CogVideoX-5b-I2V", subfolder="scheduler"
-    )
-    pipe = MagicMotionPipeline(
-        vae=vae,
-        text_encoder=text_encoder,
-        tokenizer=tokenizer,
-        transformer=transformer,
-        controlnet=controlnet,
-        scheduler=scheduler,
-    ).to(torch.bfloat16)
-
-    # 3. Enable CPU offload for the model.
-    # turn off if you have multiple GPUs or enough GPU memory(such as H100) and it will cost less time in inference
-    # and enable to("cuda")
-
-    pipe.to("cuda")
-    # pipe.enable_sequential_cpu_offload()
-    pipe.vae.enable_slicing()
-    pipe.vae.enable_tiling()
 
 
 def add_provided_example(example_name):
@@ -695,8 +607,6 @@ def main(args):
 if __name__ == "__main__":
     global model_args
     model_args = get_args()
-    load_pipe(model_args)
-    print("******************** model loaded ********************")
 
     launch_kwargs = {
         "server_name": "0.0.0.0" if "SPACE_ID" in os.environ else "127.0.0.1",
