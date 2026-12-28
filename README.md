@@ -136,6 +136,19 @@ python first_frame_generation/edit_image_flux.py
 
 ### Apple Silicon (MPS) / CPU
 
+On Apple Silicon, run these commands from the repository root. The launchers pick up `.venv` automatically. Download the stage 1 and 2 checkpoints as described above. The Gradio editor also needs SAM 2 for interactive selection.
+
+```bash
+uv venv --python 3.10 .venv
+uv pip install -r requirements-mac.txt
+.venv/bin/huggingface-cli download facebook/sam2-hiera-large sam2_hiera_large.pt --local-dir ckpts/sam2
+bash run_mask_mps.sh 2
+```
+
+The mask launcher runs the single-row mammoth demo on MPS, releases the models, then decodes on CPU. It saves the step count in the filenames under `samples/` and `samples/demo/stage1/`. Use `bash run_mask_mps.sh 50` for the full render. Pass a single-row CSV as a second argument to use another mask trajectory.
+
+For interactive box control, run `bash magicmotion/scripts/app/app.sh` and open [the local editor](http://127.0.0.1:7860). SAM loads on the first selection and CogVideoX loads when you click Generate. On MPS, the app saves the latents in `samples/app/`, releases the denoising models and tries a VAE-only decode, with CPU recovery if GPU memory runs out. Use one editor session at a time because the app shares its input and output files.
+
 Inference also runs on **Apple Silicon (MPS)** and **CPU** — the device is selected at runtime (`CUDA > MPS > CPU`), overridable with `MAGICMOTION_DEVICE`. CogVideoX-5b is fixed at 480×720×49 and is memory-marginal on a 64GB unified-memory Mac, so behavior is tunable via environment variables:
 
 | Variable                          | Effect                                                            |
@@ -145,15 +158,13 @@ Inference also runs on **Apple Silicon (MPS)** and **CPU** — the device is sel
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |
+| `MAGICMOTION_LATENTS_ONLY=<path>` | Save one CLI render's latents and skip the VAE decode.           |
 
-On a Mac the reliable path is to **denoise on MPS but decode on CPU** — the VAE decode is the heaviest op and often exceeds the MPS memory watermark even when denoising fits. Save the latents, then decode in a lean VAE-only process:
+If the final decode fails, reuse the saved latents in a VAE-only process. For example, to recover the two-step mammoth demo, run
 
 ```bash
-# 1. Denoise on MPS, persisting the finished latents just before decode
-MAGICMOTION_SAVE_LATENTS=samples/latents.pt bash magicmotion/scripts/inference/inference_mask.sh
-
-# 2. Recover the video by decoding the saved latents on CPU (fp32, no MPS watermark)
-MAGICMOTION_DEVICE=cpu python magicmotion/decode_saved_latents.py samples/latents.pt samples/out.mp4 8
+MAGICMOTION_DEVICE=cpu .venv/bin/python magicmotion/decode_saved_latents.py \
+  samples/latents_mask_demo_mask_mammoth_2steps.pt samples/out.mp4 8
 ```
 
 > **Note**: A full 50-step render is slow on Mac (hours on 64GB; much faster with other apps closed, or on 128GB where `MAGICMOTION_NO_OFFLOAD=1` fits and runs resident). Lower `MAGICMOTION_STEPS` for quick previews.

@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import gc
 import os
 import pandas as pd
 import torch
+from accelerate import init_empty_weights
 from args import get_args
 from device_utils import get_device, pick_dtype, place_pipeline
 from diffusers.models import AutoencoderKLCogVideoX
@@ -28,8 +28,8 @@ from pipelines.pipeline_magicmotion import MagicMotionPipeline
 from transformers import T5EncoderModel, T5Tokenizer
 
 
-def main(args):
-
+def load_pipeline(args):
+    """Build the inference pipeline shared by the command line and Gradio."""
     device = get_device()
     print(f"[ MagicMotion ] Using device: {device}")
 
@@ -55,50 +55,30 @@ def main(args):
         variant=args.variant,
         use_perception_head=args.use_perception_head,
     )
-    if os.path.exists(args.pretrained_perception_head_path):
-        ckpt = torch.load(
-            args.pretrained_perception_head_path, map_location="cpu", weights_only=False
+    if args.use_perception_head:
+        head = torch.load(
+            args.pretrained_perception_head_path,
+            map_location="cpu",
+            weights_only=True,
+            mmap=True,
         )
-        perception_head_state_dict = {}
-        for name, params in ckpt["state_dict"].items():
-            perception_head_state_dict[name] = params
-        m, u = transformer.perception_head.load_state_dict(
-            perception_head_state_dict, strict=False
-        )
-        print(
-            f"[ Weights from pretrained perception_head was loaded into transformer ] [M: {len(m)} | U: {len(u)}]"
-        )
-        # release the fp32 checkpoint tensors (already copied into the module)
-        del ckpt, perception_head_state_dict
-        gc.collect()
-    model_config = (
-        transformer.module.config
-        if hasattr(transformer, "module")
-        else transformer.config
-    )
-    controlnet_config = {}
-    for k, v in model_config.items():
-        if "use_perception_head" not in k:
-            controlnet_config[k] = v
-    controlnet = TrajectoryControlnet(
-        **controlnet_config,
-    )
+        transformer.perception_head.load_state_dict(head["state_dict"], assign=True)
 
-    assert args.pretrained_controlnet_path is not None
+    # The released checkpoints already contain bf16 tensors. Avoid allocating
+    # a full fp32 ControlNet and copying 12 GB of weights into it on startup.
+    controlnet_config = {
+        k: v for k, v in transformer.config.items() if k != "use_perception_head"
+    }
+    with init_empty_weights():
+        controlnet = TrajectoryControlnet(**controlnet_config)
     ckpt = torch.load(
-        args.pretrained_controlnet_path, map_location="cpu", weights_only=False
+        args.pretrained_controlnet_path,
+        map_location="cpu",
+        weights_only=True,
+        mmap=True,
     )
-    controlnet_state_dict = {}
-    for name, params in ckpt["state_dict"].items():
-        controlnet_state_dict[name] = params
-    m, u = controlnet.load_state_dict(controlnet_state_dict, strict=False)
-    print(
-        f"[ Weights from pretrained controlnet was loaded into controlnet ] [M: {len(m)} | U: {len(u)}]"
-    )
-    # release the ~12GB fp32 checkpoint tensors (already copied into the controlnet);
-    # left dangling they force the whole run into swap on a 64GB unified-memory Mac.
-    del ckpt, controlnet_state_dict
-    gc.collect()
+    controlnet.load_state_dict(ckpt["state_dict"], assign=True)
+    print(f"[ MagicMotion ] Loaded {args.pretrained_controlnet_path}")
 
     scheduler = CogVideoXDPMScheduler.from_pretrained(
         "THUDM/CogVideoX-5b-I2V", subfolder="scheduler"
@@ -112,67 +92,56 @@ def main(args):
         scheduler=scheduler,
     ).to(torch.bfloat16)
 
+    place_pipeline(pipe, device)
+    return pipe
+
+
+def main(args):
+    latents_only = os.environ.get("MAGICMOTION_LATENTS_ONLY")
+    if not args.validation_args_csv or args.num_validation_videos < 1:
+        if latents_only:
+            raise ValueError(
+                "Latent export requires a validation CSV and an enabled render."
+            )
+        return
+    validation_args = pd.read_csv(args.validation_args_csv)
+    if latents_only and len(validation_args) != 1:
+        raise ValueError("MAGICMOTION_LATENTS_ONLY requires exactly one CSV row.")
+
+    pipe = load_pipeline(args)
+    model_config = pipe.transformer.config
     num_frames = 49
     fps = 8
 
-    # 3. Device placement / memory strategy (see device_utils.place_pipeline).
-    place_pipeline(pipe, device)
-
-    # Run inference
-    if args.validation_args_csv and args.num_validation_videos > 0:
-        validation_args = pd.read_csv(args.validation_args_csv)
-        validation_prompts = validation_args["validation_prompt"].tolist()
-        validation_images = validation_args["validation_images"].tolist()
-        validation_trajectory_maps = validation_args[
-            "validation_trajectory_maps"
-        ].tolist()
-        output_paths = validation_args["output_path"].tolist()
-        controlnet_weights = validation_args["controlnet_weights"].tolist()
-        seeds = validation_args["seed"].tolist()
-        for (
-            validation_image,
-            validation_prompt,
-            validation_trajectory_map,
-            output_path,
-            weight,
-            seed,
-        ) in zip(
-            validation_images,
-            validation_prompts,
-            validation_trajectory_maps,
-            output_paths,
-            controlnet_weights,
-            seeds,
-        ):
+    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
+    for row in validation_args.itertuples(index=False):
+        output_path = row.output_path
+        if not latents_only:
             if os.path.exists(output_path):
                 print(f"Output path {output_path} already exists. Skipping.")
                 continue
-            if not os.path.exists(os.path.dirname(output_path)):
-                os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            pipeline_args = {
-                "image": load_image(validation_image),
-                "prompt": validation_prompt,
-                "guidance_scale": args.guidance_scale,
-                "use_dynamic_cfg": args.use_dynamic_cfg,
-                "height": args.height,
-                "width": args.width,
-                "max_sequence_length": model_config.max_text_seq_length,
-                "trajectory_maps": load_video(validation_trajectory_map),
-                "controlnet_weights": float(weight),
-            }
-            print("Generating:", validation_prompt)
-            # Denoising steps: fewer = faster (and lower peak memory), at some quality
-            # cost. Override with MAGICMOTION_STEPS; default 50 matches the paper.
-            num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
-            video_generate = pipe(
-                **pipeline_args,
-                num_frames=num_frames,
-                num_inference_steps=num_inference_steps,
-                generator=torch.Generator().manual_seed(seed),
-                output_type="np",
-            ).frames[0]
-
-            export_to_video(video_generate, output_path, fps=fps)
+            os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+        print("Generating:", row.validation_prompt)
+        result = pipe(
+            image=load_image(row.validation_images),
+            prompt=row.validation_prompt,
+            guidance_scale=args.guidance_scale,
+            use_dynamic_cfg=args.use_dynamic_cfg,
+            height=args.height,
+            width=args.width,
+            max_sequence_length=model_config.max_text_seq_length,
+            trajectory_maps=load_video(row.validation_trajectory_maps),
+            controlnet_weights=float(row.controlnet_weights),
+            num_frames=num_frames,
+            num_inference_steps=num_inference_steps,
+            generator=torch.Generator().manual_seed(int(row.seed)),
+            output_type="latent" if latents_only else "np",
+        )
+        if latents_only:
+            os.makedirs(os.path.dirname(latents_only) or ".", exist_ok=True)
+            torch.save(result.frames.cpu(), latents_only)
+        else:
+            export_to_video(result.frames[0], output_path, fps=fps)
 
 
 if __name__ == "__main__":

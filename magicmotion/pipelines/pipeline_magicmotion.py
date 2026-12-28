@@ -1013,8 +1013,12 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                     attention_kwargs=attention_kwargs,
                     controlnet_states=controlnet_states,
                     controlnet_weights=controlnet_weights,
+                    # The sampler only consumes noise. Retaining all 42 block
+                    # outputs for an unused segmentation mask costs ~9 GB.
+                    return_mask=False,
                     return_dict=False,
                 )
+                del controlnet_states
                 noise_pred = noise_pred.float()
 
                 # perform guidance

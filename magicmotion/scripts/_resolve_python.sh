@@ -4,8 +4,11 @@
 # `python` can resolve to an interpreter without the pinned stack, and the run dies
 # on `ModuleNotFoundError: No module named 'einops'`. Resolve deliberately instead.
 #
-# Order: $MAGICMOTION_PYTHON override > conda env named "magicmotion" > bare `python`.
+# Order: explicit override > project venv > magicmotion conda env > PATH.
 PY="${MAGICMOTION_PYTHON:-}"
+if [ -z "$PY" ] && [ -x .venv/bin/python ]; then
+    PY=.venv/bin/python
+fi
 if [ -z "$PY" ]; then
     CONDA_BASE="$(conda info --base 2>/dev/null || true)"
     if [ -n "$CONDA_BASE" ] && [ -x "$CONDA_BASE/envs/magicmotion/bin/python" ]; then

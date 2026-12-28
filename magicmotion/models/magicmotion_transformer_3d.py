@@ -108,6 +108,7 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
         controlnet_weights: Optional[
             Union[float, int, list, np.ndarray, torch.FloatTensor]
         ] = 1.0,
+        return_mask: bool = True,
     ):
         if attention_kwargs is not None:
             attention_kwargs = attention_kwargs.copy()
@@ -198,7 +199,8 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
                 hidden_states = (
                     hidden_states + controlnet_states_block * controlnet_block_weight
                 )
-            diffusion_features.append(hidden_states)
+            if return_mask and self.perception_head is not None:
+                diffusion_features.append(hidden_states)
 
         # Visualize hidden_states
         p = self.config.patch_size
@@ -208,7 +210,7 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
 
         # Do Latent Segmentation
         mask_pred = None
-        if self.perception_head is not None:
+        if return_mask and self.perception_head is not None:
             features = []
             for i in range(self.start_layer, self.end_layer + 1):
                 spatial_feature = rearrange(
