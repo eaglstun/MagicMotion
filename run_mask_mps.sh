@@ -3,7 +3,7 @@
 #
 # Bakes in everything we learned verifying the MPS path on 2026-07-10:
 #   - resolves the project Python, denoises on MPS, then exits to free memory
-#   - decodes the saved latents in a lean CPU fp32 process
+#   - decodes in a fresh MPS process with automatic CPU recovery
 #
 # Usage:  bash run_mask_mps.sh [STEPS] [CSV]
 #   STEPS  denoising steps (default 50; try 2 for a plumbing smoke test)
@@ -35,6 +35,6 @@ MAGICMOTION_DEVICE=mps MAGICMOTION_STEPS="$STEPS" MAGICMOTION_LATENTS_ONLY="$LAT
     --num_validation_videos 1 \
     --height 480 --width 720
 
-echo ">> Decoding saved latents on CPU -> $OUT"
-MAGICMOTION_DEVICE=cpu "$PY" magicmotion/decode_saved_latents.py "$LATENTS" "$OUT" 8
+echo ">> Decoding saved latents -> $OUT"
+MAGICMOTION_DEVICE="${MAGICMOTION_DEVICE:-mps}" "$PY" magicmotion/decode_saved_latents.py "$LATENTS" "$OUT" 8
 echo ">> Done: $OUT"

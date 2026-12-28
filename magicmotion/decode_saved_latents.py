@@ -14,7 +14,7 @@ Usage:
 import sys
 
 import torch
-from device_utils import get_device
+from device_utils import get_device, reclaim_memory
 from diffusers.models import AutoencoderKLCogVideoX
 from diffusers.utils import export_to_video
 from diffusers.video_processor import VideoProcessor
@@ -57,11 +57,25 @@ def decode_latents_file(latents_path, output_path, fps=8, device=None):
     return output_path
 
 
+def decode_with_cpu_fallback(latents_path, output_path, fps=8, device=None):
+    """Retry only MPS memory failures, after releasing the failed decoder."""
+    device = device or get_device()
+    try:
+        return decode_latents_file(latents_path, output_path, fps=fps, device=device)
+    except RuntimeError as error:
+        if device.type != "mps" or "out of memory" not in str(error).lower():
+            raise
+    # The traceback holds the MPS tensors until we leave the except block.
+    print("[ decode ] MPS ran out of memory, retrying on CPU")
+    reclaim_memory(device)
+    return decode_latents_file(latents_path, output_path, fps=fps, device=torch.device("cpu"))
+
+
 def main():
     latents_path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/mm_latents.pt"
     output_path = sys.argv[2] if len(sys.argv) > 2 else "samples/decoded.mp4"
     fps = int(sys.argv[3]) if len(sys.argv) > 3 else 8
-    decode_latents_file(latents_path, output_path, fps=fps)
+    decode_with_cpu_fallback(latents_path, output_path, fps=fps)
 
 
 if __name__ == "__main__":

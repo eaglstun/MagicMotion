@@ -358,7 +358,7 @@ def fn_vis_traj(traj_list, num_frames=49):
     return traj_video_path
 
 
-def model_run(prompt, seed, fps=8, num_frames=49, weight=1.0):
+def model_run(prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0):
     global pipe, predictor
     if not os.path.isfile(traj_video_path):
         raise gr.Error('Visualize a trajectory or load an example first.')
@@ -380,8 +380,9 @@ def model_run(prompt, seed, fps=8, num_frames=49, weight=1.0):
         "trajectory_maps": load_video(traj_video_path),
         "controlnet_weights": float(weight),
     }
-    # Denoising steps: fewer = faster/rougher. Override with MAGICMOTION_STEPS.
-    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
+    num_inference_steps = int(
+        steps if steps is not None else os.environ.get("MAGICMOTION_STEPS", 50)
+    )
 
     print("Generating:", prompt)
     device = get_device()
@@ -393,6 +394,7 @@ def model_run(prompt, seed, fps=8, num_frames=49, weight=1.0):
             num_inference_steps=num_inference_steps,
             generator=torch.Generator().manual_seed(seed),
             output_type="latent" if separate_decode else "np",
+            offload_after_inference=not (separate_decode and pipe.stream_controlnet),
         )
     finally:
         if separate_decode:
@@ -401,20 +403,11 @@ def model_run(prompt, seed, fps=8, num_frames=49, weight=1.0):
             reclaim_memory(device)
 
     if separate_decode:
-        from decode_saved_latents import decode_latents_file
+        from decode_saved_latents import decode_with_cpu_fallback
 
         latents_path = f"samples/app/latents_{num_inference_steps}steps.pt"
         torch.save(result.frames.cpu(), latents_path)
-        try:
-            decode_latents_file(latents_path, output_path, fps=fps, device=device)
-        except RuntimeError as error:
-            if "out of memory" not in str(error).lower():
-                raise
-            print("[ app ] MPS decode ran out of memory, retrying on CPU")
-        else:
-            return output_path
-        reclaim_memory(device)
-        decode_latents_file(latents_path, output_path, fps=fps, device=torch.device("cpu"))
+        decode_with_cpu_fallback(latents_path, output_path, fps=fps, device=device)
     else:
         export_to_video(result.frames[0], output_path, fps=fps)
     return output_path
@@ -537,6 +530,12 @@ def main(args):
                         label="Seed",
                         visible=True,
                     )
+                    default_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
+                    steps = gr.Slider(
+                        minimum=1, maximum=max(50, default_steps), step=1,
+                        value=default_steps, label="Denoising steps",
+                        info="Try 2 to check motion, 10 for a preview, or 50 for a full render.",
+                    )
                     start = gr.Button(value="Generate", visible=True)
                 with gr.Column():
                     gen_video = gr.Video(
@@ -596,7 +595,7 @@ def main(args):
         )
         start.click(
             fn=model_run,
-            inputs=[prompt, seed],
+            inputs=[prompt, seed, steps],
             outputs=gen_video,
         )
         gr.Markdown(article)

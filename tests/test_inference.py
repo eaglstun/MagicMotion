@@ -6,19 +6,21 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "magicmotion"))
+import decode_saved_latents
 import inference
+from device_utils import place_pipeline
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
+from models.trajectory_controlnet import TrajectoryControlnet
 
 
 class InferenceTests(unittest.TestCase):
-    @torch.no_grad()
-    def test_skipping_auxiliary_mask_preserves_noise(self):
-        model = MagicMotionTransformer3DModel(
+    def setUp(self):
+        self.config = dict(
             num_attention_heads=2,
             attention_head_dim=16,
             num_layers=2,
@@ -31,7 +33,12 @@ class InferenceTests(unittest.TestCase):
             sample_frames=5,
             max_text_seq_length=4,
             use_rotary_positional_embeddings=True,
-            use_perception_head=True,
+        )
+
+    @torch.no_grad()
+    def test_skipping_auxiliary_mask_preserves_noise(self):
+        model = MagicMotionTransformer3DModel(
+            **self.config, use_perception_head=True
         ).eval()
         inputs = dict(
             hidden_states=torch.randn(1, 2, 8, 8, 8),
@@ -44,6 +51,101 @@ class InferenceTests(unittest.TestCase):
         self.assertIsNotNone(reference.mask_pred)
         self.assertIsNone(result.mask_pred)
         torch.testing.assert_close(result.sample, reference.sample, rtol=0, atol=0)
+
+    @torch.no_grad()
+    def test_streaming_interleaves_blocks_and_preserves_noise(self):
+        control = TrajectoryControlnet(**self.config).eval()
+        denoiser = MagicMotionTransformer3DModel(**self.config).eval()
+        # Fresh ControlNets have zero projections. Make their contribution visible.
+        for projection in control.out_projectors:
+            torch.nn.init.normal_(projection.weight, std=0.1)
+        inputs = dict(
+            hidden_states=torch.randn(2, 2, 8, 8, 8),
+            encoder_hidden_states=torch.randn(2, 4, 16),
+            timestep=torch.tensor([10, 10]),
+        )
+        control_inputs = dict(
+            inputs,
+            hidden_states=inputs["hidden_states"][:, :, :4],
+            trajectory_hidden_states=torch.randn(2, 2, 4, 8, 8),
+            return_dict=False,
+        )
+        states = control(**control_inputs)[0]
+        self.assertIsInstance(states, tuple)
+        reference = denoiser(**inputs, controlnet_states=states).sample
+        order = []
+        for model, name in [(control, "control"), (denoiser, "denoise")]:
+            for block in model.transformer_blocks:
+                block.register_forward_hook(lambda *args, tag=name: order.append(tag))
+        stream = control(**control_inputs, stream=True)[0]
+        self.assertEqual(order, [])
+        result = denoiser(**inputs, controlnet_states=stream).sample
+        self.assertEqual(order, ["denoise", "control"] * 2)
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+    @patch("device_utils.reclaim_memory")
+    def test_streaming_respects_device_and_placement_overrides(self, _):
+        for device, override, stream in [
+            ("mps", {}, True),
+            ("cpu", {}, False),
+            ("cuda", {}, False),
+            ("mps", {"MAGICMOTION_NO_OFFLOAD": "1"}, False),
+            ("mps", {"MAGICMOTION_CPU_OFFLOAD": "1"}, False),
+            ("mps", {"MAGICMOTION_STREAM_CONTROL": "0"}, False),
+        ]:
+            env = {"MAGICMOTION_STREAM_CONTROL": "1", **override}
+            with (
+                self.subTest(device=device, env=env),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                pipe = Mock(stream_controlnet=False)
+                place_pipeline(pipe, torch.device(device))
+                self.assertEqual(pipe.stream_controlnet, stream)
+                if stream:
+                    self.assertEqual(pipe.model_cpu_offload_seq, "text_encoder->vae")
+                    pipe.enable_model_cpu_offload.assert_called_once()
+
+    @patch("device_utils.reclaim_memory")
+    def test_mps_auto_placement_uses_recommended_working_set(self, _):
+        for gib, expected in [(32, False), (48, True), (52, True)]:
+            with (
+                self.subTest(gib=gib),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(
+                    torch.mps,
+                    "recommended_max_memory",
+                    return_value=gib * 1024**3,
+                    create=True,
+                ),
+            ):
+                pipe = Mock(stream_controlnet=False)
+                place_pipeline(pipe, torch.device("mps"))
+                self.assertEqual(pipe.stream_controlnet, expected)
+
+    @patch("decode_saved_latents.reclaim_memory")
+    @patch("decode_saved_latents.decode_latents_file")
+    def test_decode_retries_only_mps_memory_failures(self, decode, reclaim):
+        mps = torch.device("mps")
+        decode.side_effect = [RuntimeError("MPS backend out of memory"), "clip.mp4"]
+        result = decode_saved_latents.decode_with_cpu_fallback(
+            "in.pt", "clip.mp4", device=mps
+        )
+        self.assertEqual(result, "clip.mp4")
+        reclaim.assert_called_once_with(mps)
+        self.assertEqual(
+            [c.kwargs["device"].type for c in decode.call_args_list], ["mps", "cpu"]
+        )
+        for device, message in [
+            (mps, "invalid tensor"),
+            (torch.device("cpu"), "out of memory"),
+        ]:
+            decode.reset_mock()
+            decode.side_effect = RuntimeError(message)
+            with self.assertRaisesRegex(RuntimeError, message):
+                decode_saved_latents.decode_with_cpu_fallback(
+                    "in.pt", "clip.mp4", device=device
+                )
+            decode.assert_called_once()
 
     def test_latents_only_preserves_batch_and_rejects_multiple_rows(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -72,9 +174,11 @@ class InferenceTests(unittest.TestCase):
                 patch.object(inference, "export_to_video") as export,
             ):
                 pipe = load.return_value
+                pipe.stream_controlnet = True
                 pipe.return_value.frames = frames
                 inference.main(args)
                 self.assertEqual(pipe.call_args.kwargs["output_type"], "latent")
+                self.assertFalse(pipe.call_args.kwargs["offload_after_inference"])
                 torch.testing.assert_close(
                     torch.load(output, weights_only=True), frames
                 )

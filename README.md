@@ -153,16 +153,30 @@ uv pip install -r requirements-mac.txt
 bash run_mask_mps.sh 2
 ```
 
-The mask launcher runs the single-row mammoth demo on MPS, releases the models, then decodes on CPU. It saves the step count in the filenames under `samples/` and `samples/demo/stage1/`. Use `bash run_mask_mps.sh 50` for the full render. Pass a single-row CSV as a second argument to use another mask trajectory.
+The mask launcher runs the single-row mammoth demo on MPS, releases the models, then decodes in a fresh process on MPS. If the decoder runs out of GPU memory, it retries on CPU. The launcher saves the step count in the filenames under `samples/` and `samples/demo/stage1/`. Use `bash run_mask_mps.sh 50` for the full render. Pass a single-row CSV as a second argument to use another mask trajectory.
 
 For interactive box control, run `bash magicmotion/scripts/app/app.sh` and open [the local editor](http://127.0.0.1:7860). SAM loads on the first selection and CogVideoX loads when you click Generate. On MPS, the app saves the latents in `samples/app/`, releases the denoising models and tries a VAE-only decode, with CPU recovery if GPU memory runs out. Use one editor session at a time because the app shares its input and output files.
 
-Inference also runs on **Apple Silicon (MPS)** and **CPU** — the device is selected at runtime (`CUDA > MPS > CPU`), overridable with `MAGICMOTION_DEVICE`. CogVideoX-5b is fixed at 480×720×49 and is memory-marginal on a 64GB unified-memory Mac, so behavior is tunable via environment variables:
+**Choosing a step count.** Use the editor’s **Denoising steps** slider or set `MAGICMOTION_STEPS` before launching. Try 2 to check the direction of motion and 10 for a sharper preview. Every setting produces 49 frames at 720 × 480. More steps give the model more time to refine each frame.
+
+Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Max. These stage 2 timings include decoding. The 2- and 50-step clips used the original offload settings. The 10- and 20-step clips used streaming.
+
+| Steps | Wall time | What to look for |
+| ----: | --------: | ---------------- |
+| 2 | ~7 min | Direction of travel, with soft detail |
+| 10 | 23 min 54 s | A sharper float and background |
+| 20 | 45 min 55 s | More detail in the leaves and reflections |
+| 50 | ~2 h 24 min | Full run at the default step count |
+
+**How the Mac saves memory.** On Macs where MPS recommends a working set of at least 48 GiB, both denoising models stay on the GPU during the loop. ControlNet passes each layer’s output directly to the matching transformer layer. This frees each output as soon as the transformer has used it. Smaller Macs and PyTorch builds without a working-set estimate keep the original offload order.
+
+In a paired 10-step stage 2 test on a 64 GB M4 Max, the highest sampled MPS driver allocation fell from 44.5 GB to 32.5 GB. Loading the models, generating the clip and saving the latents took 23 min 56 s with the original settings and 23 min 6 s with streaming. The saved tensors matched exactly. These times exclude video decoding and cover one run per setting with the same input, path, prompt and seed.
 
 | Variable                          | Effect                                                            |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
-| `MAGICMOTION_STEPS`               | Denoising steps (default `50`; fewer = faster / rougher).         |
+| `MAGICMOTION_STEPS`               | CLI step count and editor slider default (normally `50`).          |
+| `MAGICMOTION_STREAM_CONTROL`      | Use `1` to force MPS streaming or `0` for the original offload order. Explicit offload flags take priority. |
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |

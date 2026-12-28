@@ -60,6 +60,17 @@ def reclaim_memory(device: torch.device) -> None:
         torch.cuda.empty_cache()
 
 
+def _stream_on_mps() -> bool:
+    """Keep both denoisers resident on Macs with enough GPU working space."""
+    override = os.environ.get("MAGICMOTION_STREAM_CONTROL")
+    if override is not None:
+        return override == "1"
+    # The 5B stage 2 run used ~33 GB of driver memory on a 64 GB M4 Max.
+    # Leave headroom and retain the original offload path on older PyTorch.
+    recommended = getattr(torch.mps, "recommended_max_memory", None)
+    return recommended is not None and recommended() >= 48 * 1024**3
+
+
 def place_pipeline(pipe, device: torch.device) -> None:
     """Apply MagicMotion's per-environment memory strategy to a built pipeline.
 
@@ -69,9 +80,9 @@ def place_pipeline(pipe, device: torch.device) -> None:
         VAE encode + denoising step overflow 64GB unless little else is running.
       - CUDA or ``MAGICMOTION_CPU_OFFLOAD=1``: sequential (layer-by-layer) offload —
         lowest peak, the ~24GB-VRAM path; thrashes on MPS.
-      - MPS / CPU default: model (module-level) offload — the reliable Mac path; the VAE
-        encode runs with the transformer parked, the transformer stays resident through
-        the loop. Slow on unified memory but completes where the resident path OOMs.
+      - MPS: use model offload for text and VAE. With sufficient working space,
+        keep both denoisers on MPS and stream one control residual at a time.
+      - CPU and smaller Macs: original model-level offload chain.
 
     Then enables VAE slicing/tiling and reclaims leftover cache before the heavy VAE encode.
     ``pipe`` is duck-typed (any diffusers pipeline) so this module stays diffusers-free.
@@ -81,6 +92,12 @@ def place_pipeline(pipe, device: torch.device) -> None:
     elif device.type == "cuda" or os.environ.get("MAGICMOTION_CPU_OFFLOAD") == "1":
         pipe.enable_sequential_cpu_offload(device=device)
     else:
+        if device.type == "mps" and _stream_on_mps():
+            # Diffusers gives models outside the sequence independent hooks.
+            # Both denoisers load on first use and stay on MPS together.
+            pipe.model_cpu_offload_seq = "text_encoder->vae"
+            pipe.stream_controlnet = True
+            print("[ MagicMotion ] Streaming ControlNet residuals on MPS")
         pipe.enable_model_cpu_offload(device=device)
     pipe.vae.enable_slicing()
     # Default tiles keep the 49-frame VAE encode within the resident-memory budget once

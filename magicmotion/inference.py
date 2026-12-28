@@ -136,6 +136,7 @@ def main(args):
             num_inference_steps=num_inference_steps,
             generator=torch.Generator().manual_seed(int(row.seed)),
             output_type="latent" if latents_only else "np",
+            offload_after_inference=not (latents_only and pipe.stream_controlnet),
         )
         if latents_only:
             os.makedirs(os.path.dirname(latents_only) or ".", exist_ok=True)
