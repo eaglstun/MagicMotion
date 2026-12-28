@@ -19,6 +19,9 @@ source magicmotion/scripts/_resolve_python.sh
 STEPS="${1:-50}"
 CSV="${2:-magicmotion/validation_args/demo/demo_mask_mammoth.csv}"
 NAME="$(basename "$CSV" .csv)_${STEPS}steps"
+if [[ "${MAGICMOTION_MPS_ATTENTION:-}" == "windowed" ]]; then
+  NAME="${NAME}_windowed"
+fi
 LATENTS="samples/latents_mask_${NAME}.pt"
 OUT="samples/demo/stage1/${NAME}_mps.mp4"
 

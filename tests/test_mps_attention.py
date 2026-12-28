@@ -57,6 +57,94 @@ class AttentionTests(unittest.TestCase):
             self.assertIsInstance(
                 layer.processor, mps_attention.MPSCogVideoXAttnProcessor
             )
+            self.assertFalse(layer.processor.windowed)
+
+    @patch.dict(os.environ, MAGICMOTION_MPS_ATTENTION="windowed")
+    @patch.object(torch.mps, "compile_shader", create=True)
+    @patch.object(mps_attention, "_rotary_kernel")
+    def test_preview_schedule_and_editor_override(self, *_):
+        for override in (None, False):
+            for model in (self.pipe.controlnet, self.pipe.transformer):
+                model.transformer_blocks = [
+                    SimpleNamespace(attn1=make_attention()) for _ in range(16)
+                ]
+            mps_attention.enable_mps_attention(self.pipe, windowed=override)
+            for model in (self.pipe.controlnet, self.pipe.transformer):
+                self.assertEqual(
+                    [b.attn1.processor.windowed for b in model.transformer_blocks],
+                    [override is None and i in (6, 7, 9) for i in range(16)],
+                )
+
+    @patch.object(
+        torch.backends.mps, "get_name", return_value="Unknown GPU", create=True
+    )
+    @patch.object(torch.mps, "compile_shader", create=True)
+    def test_unknown_device_skips_specialized_kernel(self, compile_shader, _):
+        self.assertIsNone(mps_attention._dense_library.__wrapped__())
+        compile_shader.assert_not_called()
+
+    @patch.object(
+        torch.backends.mps, "get_name", return_value="Apple M4 Max", create=True
+    )
+    @patch.object(
+        torch.mps, "compile_shader", create=True, side_effect=SyntaxError("unsupported")
+    )
+    def test_failed_dense_compilation_falls_back(self, *_):
+        with self.assertWarnsRegex(UserWarning, "using PyTorch SDPA"):
+            self.assertIsNone(mps_attention._dense_library.__wrapped__())
+
+    @unittest.skipUnless(
+        torch.backends.mps.is_available() and hasattr(torch.mps, "compile_shader"),
+        "requires MPS shader support",
+    )
+    @patch.object(
+        torch.backends.mps, "get_name", return_value="Apple M4 Max", create=True
+    )
+    @patch.object(torch.mps, "compile_shader", create=True)
+    @patch.object(mps_attention, "_run_dense", side_effect=lambda lib, q, k, v: q)
+    def test_wrong_dense_result_disables_kernel(self, *_):
+        with self.assertWarnsRegex(UserWarning, "failed its output check"):
+            self.assertIsNone(mps_attention._dense_library.__wrapped__())
+
+    @unittest.skipUnless(
+        torch.backends.mps.is_available()
+        and getattr(torch.backends.mps, "get_name", lambda: "")() == "Apple M4 Max"
+        and hasattr(torch.mps, "compile_shader"),
+        "requires M4 Max",
+    )
+    @torch.no_grad()
+    def test_dense_metal_matches_pytorch_and_preserves_rng(self):
+        rng = torch.get_rng_state()
+        lib = mps_attention._dense_library()
+        self.assertIsNotNone(lib)
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+        # Cover multiple heads, the partial final key tile, and sharp logits.
+        q, k, v = [
+            torch.randn(1, 2, 17776, 64, device="mps", dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+        q[:, 1] *= 4
+        expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        actual = mps_attention._run_dense(lib, q, k, v)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_windows_match_explicit_mask(self):
+        # Use a small grid so a full reference mask is affordable.
+        text, frame = 5, 3
+        length = text + 13 * frame
+        q, k, v = [torch.randn(2, 3, length, 8) for _ in range(3)]
+        positions = (torch.arange(length) - text) // frame
+        pair_start = ((positions[:, None] - 1) // 2) * 2 + 1
+        mask = (
+            (positions[:, None] <= 0)
+            | (positions <= 0)
+            | ((positions >= pair_start - 1) & (positions <= pair_start + 2))
+        )
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask
+        )
+        actual = mps_attention._windowed_attention(q, k, v, text, frame)
+        torch.testing.assert_close(actual, expected)
 
     @patch.dict(os.environ, MAGICMOTION_MPS_ATTENTION="1")
     @patch.object(torch.mps, "compile_shader", create=True)
@@ -121,6 +209,34 @@ class AttentionTests(unittest.TestCase):
             result = attn(video, text, image_rotary_emb=rope)
             kernel.assert_called_once()
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        # A single latent frame is outside the supported preview grid.
+        attn.set_processor(mps_attention.MPSCogVideoXAttnProcessor(windowed=True))
+        with patch.object(mps_attention, "_windowed_attention") as window:
+            result = attn(video, text, image_rotary_emb=rope)
+            window.assert_not_called()
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "requires MPS")
+    @torch.no_grad()
+    def test_metal_windows_preserve_global_queries_and_long_range_isolation(self):
+        text, frame = 7, 32
+        length = text + 13 * frame
+        q, k, v = [
+            torch.randn(2, 2, length, 64, device="mps", dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+        before = mps_attention._windowed_attention(q, k, v, text, frame)
+        dense = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        prefix = text + frame
+        torch.testing.assert_close(before[:, :, :prefix], dense[:, :, :prefix])
+        v[:, :, -frame:] += 5
+        after = mps_attention._windowed_attention(q, k, v, text, frame)
+        first_pair = slice(prefix, prefix + 2 * frame)
+        torch.testing.assert_close(
+            before[:, :, first_pair], after[:, :, first_pair], rtol=0, atol=0
+        )
+        self.assertFalse(torch.equal(before[:, :, :prefix], after[:, :, :prefix]))
+        self.assertFalse(torch.equal(before[:, :, -frame:], after[:, :, -frame:]))
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "requires MPS")
     @patch.object(mps_attention, "_rotary_kernel")

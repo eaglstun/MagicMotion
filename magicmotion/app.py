@@ -358,14 +358,18 @@ def fn_vis_traj(traj_list, num_frames=49):
     return traj_video_path
 
 
-def model_run(prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0):
+def model_run(
+    prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *, windowed=None
+):
     global pipe, predictor
     if not os.path.isfile(traj_video_path):
         raise gr.Error('Visualize a trajectory or load an example first.')
+    if windowed is None:
+        windowed = os.environ.get("MAGICMOTION_MPS_ATTENTION") == "windowed"
     if pipe is None:
         predictor = None
         reclaim_memory(get_device())
-        pipe = load_pipeline(model_args)
+        pipe = load_pipeline(model_args, windowed_attention=windowed)
 
     if not os.path.exists(os.path.dirname(output_path)):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -405,11 +409,13 @@ def model_run(prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0):
     if separate_decode:
         from decode_saved_latents import decode_with_cpu_fallback
 
-        latents_path = f"samples/app/latents_{num_inference_steps}steps.pt"
+        suffix = "_windowed" if windowed else ""
+        latents_path = f"samples/app/latents_{num_inference_steps}steps{suffix}.pt"
         torch.save(result.frames.cpu(), latents_path)
-        decode_with_cpu_fallback(latents_path, output_path, fps=fps, device=device)
-    else:
-        export_to_video(result.frames[0], output_path, fps=fps)
+        video_path = "samples/app/output_windowed.mp4" if windowed else output_path
+        decode_with_cpu_fallback(latents_path, video_path, fps=fps, device=device)
+        return video_path
+    export_to_video(result.frames[0], output_path, fps=fps)
     return output_path
 
 
@@ -536,6 +542,17 @@ def main(args):
                         value=default_steps, label="Denoising steps",
                         info="Try 2 to check motion, 10 for a preview, or 50 for a full render.",
                     )
+                    attention_mode = os.environ.get("MAGICMOTION_MPS_ATTENTION")
+                    windowed = gr.Checkbox(
+                        label="Faster preview with windowed attention",
+                        value=attention_mode == "windowed",
+                        visible=(
+                            get_device().type == "mps"
+                            and attention_mode != "0"
+                            and hasattr(torch.mps, "compile_shader")
+                        ),
+                        info="Approximate motion and detail. Leave off for final renders.",
+                    )
                     start = gr.Button(value="Generate", visible=True)
                 with gr.Column():
                     gen_video = gr.Video(
@@ -593,9 +610,14 @@ def main(args):
             inputs=click_points,
             outputs=[vis_traj],
         )
+
+        def generate(prompt, seed, steps, windowed):
+            return model_run(prompt, seed, steps, windowed=windowed)
+
         start.click(
-            fn=model_run,
-            inputs=[prompt, seed, steps],
+            fn=generate,
+            api_name="model_run",
+            inputs=[prompt, seed, steps, windowed],
             outputs=gen_video,
         )
         gr.Markdown(article)

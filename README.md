@@ -172,18 +172,22 @@ Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Ma
 
 In a paired 10-step stage 2 test on a 64 GB M4 Max, the highest sampled MPS driver allocation fell from 44.5 GB to 32.5 GB. Loading the models, generating the clip and saving the latents took 23 min 56 s with the original settings and 23 min 6 s with streaming. The saved tensors matched exactly. These times exclude video decoding and cover one run per setting with the same input, path, prompt and seed.
 
-**Faster attention on Apple Silicon.** During BF16 inference, a Metal kernel applies rotary position embeddings to queries and keys in one pass. PyTorch still computes full attention over all text and video tokens. Both the editor and the CLI use this automatically when the Mac can compile the kernel. Otherwise they keep the standard Diffusers processor.
+**Full attention is the default.** On Apple Silicon, a Metal kernel applies rotary position embeddings to queries and keys in one pass. On the M4 Max, a second kernel packs keys and values for the GPU and computes full attention over all 17,776 tokens in small tiles. The first time it runs, it checks its output against PyTorch. Other GPUs, unsupported shapes and failed checks use PyTorch’s attention calculation. If the rotary kernel is unavailable, the editor and CLI keep the standard Diffusers processor.
 
-On the 64 GB M4 Max, median time for one full-size attention layer fell from 1,219 to 1,173 ms across eight calls per setting. In a separate two-step stage 2 preview with streaming enabled, the time from model loading through latent export fell from 349 to 339 seconds. The saved tensors matched byte for byte. That preview comparison used one run per setting and excluded video decoding.
+**For a faster motion check**, tick **Faster preview with windowed attention** in the Mac editor or run `MAGICMOTION_MPS_ATTENTION=windowed bash run_mask_mps.sh 2`. This lets selected middle layers focus on nearby frames. Text and the first frame still see the whole clip. The editor and mask launcher save these previews separately with `_windowed` in the filenames. Motion and detail can change, so turn it off for final renders.
 
-To test your Mac, run `.venv/bin/python tests/benchmark_mps_attention.py` with the stage 2 checkpoint installed. It checks that the text and video outputs match exactly, then times one full-size attention layer with synthetic inputs.
+On a 64 GB M4 Max, the median time for one full-size attention layer was 1,230 ms with Diffusers, 1,143 ms with the rotary optimization alone and 1,043 ms with both kernels. A windowed layer took 659 ms. The preview uses a mix of full and windowed layers.
+
+In a two-step stage 2 render with streaming enabled, full attention took 330 seconds with both kernels and 344 seconds with the rotary optimization alone. The saved tensors matched byte for byte. The windowed preview took 282 seconds. It followed the same direction of motion but changed the reflections and background. These times cover one run per setting, from model loading through latent export, excluding video decoding.
+
+Run `.venv/bin/python tests/benchmark_mps_attention.py` with the stage 2 checkpoint installed to repeat the benchmark. It uses synthetic inputs, checks that full attention matches Diffusers exactly and times eight calls per setting.
 
 | Variable                          | Effect                                                            |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
 | `MAGICMOTION_STEPS`               | CLI step count and editor slider default (normally `50`).          |
 | `MAGICMOTION_STREAM_CONTROL`      | Use `1` to force MPS streaming or `0` for the original offload order. Explicit offload flags take priority. |
-| `MAGICMOTION_MPS_ATTENTION`       | Set to `0` before launching to use standard Diffusers attention on MPS. |
+| `MAGICMOTION_MPS_ATTENTION`       | Use `1` for full attention (default), `windowed` for an approximate preview or `0` for standard Diffusers attention. |
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |

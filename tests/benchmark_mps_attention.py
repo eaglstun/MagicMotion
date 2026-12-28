@@ -3,6 +3,7 @@
 import statistics
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -54,35 +55,77 @@ def main():
         device=torch.device("mps"),
     )
 
+    stock = layer.processor
+    previous = mps_attention.MPSCogVideoXAttnProcessor()
+    metal = mps_attention.MPSCogVideoXAttnProcessor()
+    preview = mps_attention.MPSCogVideoXAttnProcessor(windowed=True)
+
     def run(processor):
         layer.set_processor(processor)
-        torch.mps.synchronize()
-        start = time.perf_counter()
-        result = layer(states[:, 226:], states[:, :226], image_rotary_emb=rope)
-        torch.mps.synchronize()
-        return result, (time.perf_counter() - start) * 1000
+        # Isolate the SDPA change from the earlier rotary optimization.
+        context = (
+            patch.object(
+                mps_attention,
+                "_full_attention",
+                torch.nn.functional.scaled_dot_product_attention,
+            )
+            if processor is previous
+            else nullcontext()
+        )
+        with context:
+            torch.mps.synchronize()
+            start = time.perf_counter()
+            result = layer(states[:, 226:], states[:, :226], image_rotary_emb=rope)
+            torch.mps.synchronize()
+            return result, (time.perf_counter() - start) * 1000
 
-    stock, metal = layer.processor, mps_attention.MPSCogVideoXAttnProcessor()
+    specialized = mps_attention._dense_library() is not None
+    print("Full attention backend:", "packed Metal" if specialized else "PyTorch SDPA")
     reference, _ = run(stock)
     # A silent fallback would time the same processor twice.
-    with patch.object(
-        mps_attention, "_rotary_kernel", wraps=mps_attention._rotary_kernel
-    ) as kernel:
+    with (
+        patch.object(
+            mps_attention, "_run_dense", wraps=mps_attention._run_dense
+        ) as dense,
+        patch.object(
+            mps_attention, "_rotary_kernel", wraps=mps_attention._rotary_kernel
+        ) as kernel,
+    ):
         candidate, _ = run(metal)
         kernel.assert_called_once()
+        if specialized:
+            dense.assert_called_once()
     torch.testing.assert_close(candidate, reference, rtol=0, atol=0)
     print("Video and text outputs match exactly.")
     del reference, candidate
 
-    timings = {stock: [], metal: []}
+    with patch.object(
+        mps_attention, "_windowed_attention", wraps=mps_attention._windowed_attention
+    ) as window:
+        outputs, _ = run(preview)
+        window.assert_called_once()
+        if not all(torch.isfinite(t).all() for t in outputs):
+            raise ValueError("Non-finite windowed output")
+        del outputs
+
+    timings = {stock: [], previous: [], metal: [], preview: []}
     for i in range(8):
-        for processor in (stock, metal) if i % 2 == 0 else (metal, stock):
+        for processor in timings if i % 2 == 0 else reversed(timings):
             result, elapsed = run(processor)
             timings[processor].append(elapsed)
             del result
-    baseline, optimized = (statistics.median(timings[p]) for p in (stock, metal))
-    print(f"Median of 8 calls: Diffusers {baseline:.1f} ms, Metal {optimized:.1f} ms")
-    print(f"Change in layer time: {100 * (optimized / baseline - 1):+.1f}%")
+    baseline, rotary, optimized, local = map(statistics.median, timings.values())
+    print(
+        f"Median of 8 calls: Diffusers {baseline:.1f} ms, rotary only {rotary:.1f} ms, "
+        f"full Metal {optimized:.1f} ms"
+    )
+    print(f"Full layer vs Diffusers: {100 * (optimized / baseline - 1):+.1f}%")
+    if specialized:
+        print(f"Full layer vs rotary only: {100 * (optimized / rotary - 1):+.1f}%")
+    print(
+        f"Windowed layer: {local:.1f} ms ({100 * (local / optimized - 1):+.1f}% vs full Metal)"
+    )
+    print("Preview mode also runs full layers. These timings cover one layer only.")
 
 
 if __name__ == "__main__":

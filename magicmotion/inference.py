@@ -29,7 +29,7 @@ from pipelines.pipeline_magicmotion import MagicMotionPipeline
 from transformers import T5EncoderModel, T5Tokenizer
 
 
-def load_pipeline(args):
+def load_pipeline(args, *, windowed_attention=None):
     """Build the inference pipeline shared by the command line and Gradio."""
     device = get_device()
     print(f"[ MagicMotion ] Using device: {device}")
@@ -96,7 +96,7 @@ def load_pipeline(args):
     if device.type == "mps":
         from models.mps_attention import enable_mps_attention
 
-        enable_mps_attention(pipe)
+        enable_mps_attention(pipe, windowed=windowed_attention)
     place_pipeline(pipe, device)
     return pipe
 

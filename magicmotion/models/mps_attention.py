@@ -3,6 +3,7 @@
 import os
 import warnings
 from functools import lru_cache
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -35,8 +36,98 @@ def _rotary_kernel():
     return torch.mps.compile_shader(_ROTARY).rotate_qk
 
 
+_TOKENS = 226 + 13 * 30 * 45
+
+
+def _run_dense(lib, q, k, v):
+    # The shader processes 16 rows per SIMD group, four groups per threadgroup.
+    packed_k, packed_v = torch.empty_like(k), torch.empty_like(v)
+    lib.pack_kv(k, v, packed_k, packed_v, threads=(k.numel() // 2,))
+    output = torch.empty_like(q)
+    lib.dense(
+        q,
+        packed_k,
+        packed_v,
+        output,
+        threads=(((_TOKENS + 63) // 64) * 128, q.size(0) * q.size(1)),
+        group_size=(128, 1),
+    )
+    return output
+
+
+@lru_cache(maxsize=1)
+def _dense_library():
+    """Validate the GPU-specific fragment layout once, without advancing render RNG."""
+    get_name = getattr(torch.backends.mps, "get_name", None)
+    if get_name is None or get_name() != "Apple M4 Max":
+        return None
+    try:
+        source = Path(__file__).with_name("dense_attention.metal").read_text()
+        lib = torch.mps.compile_shader(source)
+        generator = torch.Generator().manual_seed(63)
+        q, k, v = [
+            torch.randn(
+                1, 1, _TOKENS, 64, dtype=torch.bfloat16, generator=generator
+            ).to("mps")
+            for _ in range(3)
+        ]
+        reference = F.scaled_dot_product_attention(q, k, v)
+        if torch.equal(_run_dense(lib, q, k, v), reference):
+            return lib
+        warnings.warn(
+            "Dense Metal attention failed its output check, using PyTorch SDPA"
+        )
+    except (OSError, RuntimeError, SyntaxError, ValueError) as error:
+        warnings.warn(f"Dense Metal attention unavailable, using PyTorch SDPA: {error}")
+    return None
+
+
+def _full_attention(q, k, v):
+    # Do not bind arbitrary strides, types or sizes to the fixed-grid shader.
+    if (
+        q.shape[-2:] == (_TOKENS, 64)
+        and q.ndim == 4
+        and q.shape[:2] in ((1, 48), (2, 48))
+        and q.device.type == "mps"
+        and all(
+            x.shape == q.shape and x.dtype == torch.bfloat16 and x.is_contiguous()
+            for x in (q, k, v)
+        )
+    ):
+        lib = _dense_library()
+        if lib is not None:
+            return _run_dense(lib, q, k, v)
+    return F.scaled_dot_product_attention(q, k, v)
+
+
+def _windowed_attention(q, k, v, text_tokens, frame_tokens):
+    """Approximate preview attention without allocating a quadratic mask."""
+    # Text and the conditioning frame can see the entire clip. All other
+    # queries keep that prefix and a pair of frames with one neighbor on
+    # either side. Every query is evaluated once, in its original order.
+    prefix = text_tokens + frame_tokens
+    outputs = [F.scaled_dot_product_attention(q[:, :, :prefix], k, v)]
+    for start in range(prefix, q.size(2), 2 * frame_tokens):
+        stop = start + 2 * frame_tokens
+        left = max(prefix, start - frame_tokens)
+        right = stop + frame_tokens
+        if left == prefix:
+            keys, values = k[:, :, :right], v[:, :, :right]
+        else:
+            keys = torch.cat((k[:, :, :prefix], k[:, :, left:right]), dim=2)
+            values = torch.cat((v[:, :, :prefix], v[:, :, left:right]), dim=2)
+        outputs.append(
+            F.scaled_dot_product_attention(q[:, :, start:stop], keys, values)
+        )
+    return torch.cat(outputs, dim=2)
+
+
 class MPSCogVideoXAttnProcessor(CogVideoXAttnProcessor2_0):
-    """Keep dense PyTorch attention, fusing just the rotary embedding."""
+    """Fused rotary embedding with full attention or opt-in temporal windows."""
+
+    def __init__(self, *, windowed=False):
+        super().__init__()
+        self.windowed = windowed
 
     def __call__(
         self,
@@ -106,16 +197,23 @@ class MPSCogVideoXAttnProcessor(CogVideoXAttnProcessor2_0):
             text_tokens * 32,
             threads=(video_tokens * 32, batch * attn.heads),
         )
-        output = F.scaled_dot_product_attention(q, k, v)
+        # Only the released 49-frame 480x720 model has this latent grid.
+        if self.windowed and video_tokens == 13 * 30 * 45:
+            output = _windowed_attention(q, k, v, text_tokens, 30 * 45)
+        else:
+            output = _full_attention(q, k, v)
         output = output.transpose(1, 2).reshape(batch, -1, attn.inner_dim)
         output = attn.to_out[1](attn.to_out[0](output))
         return output[:, text_tokens:], output[:, :text_tokens]
 
 
-def enable_mps_attention(pipe):
+def enable_mps_attention(pipe, *, windowed=None):
     """Only replace standard CogVideoX processors on the two denoisers."""
-    if os.environ.get("MAGICMOTION_MPS_ATTENTION") == "0":
+    mode = os.environ.get("MAGICMOTION_MPS_ATTENTION")
+    if mode == "0":
         return
+    if windowed is None:
+        windowed = mode == "windowed"
     if not hasattr(torch.mps, "compile_shader"):
         return
     try:
@@ -125,7 +223,13 @@ def enable_mps_attention(pipe):
             f"Metal rotary kernel unavailable, keeping Diffusers attention: {error}"
         )
         return
+    if windowed:
+        print("[ MagicMotion ] Using approximate windowed attention for MPS previews")
     for model in (pipe.controlnet, pipe.transformer):
-        for block in model.transformer_blocks:
+        blocks = model.transformer_blocks
+        for index, block in enumerate(blocks):
             if type(block.attn1.processor) is CogVideoXAttnProcessor2_0:
-                block.attn1.set_processor(MPSCogVideoXAttnProcessor())
+                # Preserve the first and last six blocks and mix information
+                # across the full clip every fourth block in between.
+                local = windowed and 6 <= index < len(blocks) - 6 and index % 4 != 0
+                block.attn1.set_processor(MPSCogVideoXAttnProcessor(windowed=local))
