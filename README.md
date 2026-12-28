@@ -1,3 +1,11 @@
+# MagicMotion on Apple Silicon
+
+**MagicMotion turns a still picture into a short video. You decide what moves and where it goes.** Try it with the [inflatable unicorn](assets/images/condition/floatie.jpg). Click the float in the editor, draw a path across the pool, and type “A unicorn drifts gently to the right.” MagicMotion uses your path to guide the motion as it generates each frame.
+
+**Why this fork?** The [original MagicMotion](https://github.com/quanhaol/MagicMotion) uses NVIDIA’s CUDA. This fork runs the same models locally on an Apple Silicon Mac using PyTorch’s MPS backend. Since the Mac’s CPU and GPU share memory, the editor saves its work and unloads the big models before decoding the video. If the GPU still runs out of room, the CPU can finish the job without starting over.
+
+☞ **[Set up your Mac](#apple-silicon-mps--cpu) and try a two-step preview first.** Run `MAGICMOTION_STEPS=2 bash magicmotion/scripts/app/app.sh` to check the motion before committing to all 50 steps. On a 64 GB M4 Max, our full render took about 2 hours and 24 minutes for six seconds of video. (The unicorn was in no particular hurry.)
+
 <img src="assets/teaser2.webp" width="100%" alt="Teaser Image">
 <br>
 <a href="https://arxiv.org/pdf/2503.16421"><img src="https://img.shields.io/static/v1?label=Paper&message=2503.16421&color=red&logo=arxiv" alt="Paper"></a>
@@ -63,7 +71,7 @@ Extensive experiments demonstrate that MagicMotion outperforms previous methods 
 
 ```bash
 # Clone this repository.
-git clone https://github.com/quanhaol/MagicMotion
+git clone https://github.com/eaglstun/MagicMotion
 cd MagicMotion
 
 # Install requirements
