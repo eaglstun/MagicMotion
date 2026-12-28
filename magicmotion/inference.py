@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+
 import pandas as pd
 import torch
 from accelerate import init_empty_weights
@@ -22,13 +23,13 @@ from device_utils import get_device, pick_dtype, place_pipeline
 from diffusers.models import AutoencoderKLCogVideoX
 from diffusers.schedulers import CogVideoXDPMScheduler
 from diffusers.utils import export_to_video, load_image, load_video
-from models.trajectory_controlnet import TrajectoryControlnet
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
+from models.trajectory_controlnet import TrajectoryControlnet
 from pipelines.pipeline_magicmotion import MagicMotionPipeline
 from transformers import T5EncoderModel, T5Tokenizer
 
 
-def load_pipeline(args):
+def load_pipeline(args, *, windowed_attention=None):
     """Build the inference pipeline shared by the command line and Gradio."""
     device = get_device()
     print(f"[ MagicMotion ] Using device: {device}")
@@ -92,6 +93,10 @@ def load_pipeline(args):
         scheduler=scheduler,
     ).to(torch.bfloat16)
 
+    if device.type == "mps":
+        from models.mps_attention import enable_mps_attention
+
+        enable_mps_attention(pipe, windowed=windowed_attention)
     place_pipeline(pipe, device)
     return pipe
 
@@ -113,7 +118,7 @@ def main(args):
     num_frames = 49
     fps = 8
 
-    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
+    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", "50"))
     for row in validation_args.itertuples(index=False):
         output_path = row.output_path
         if not latents_only:
@@ -136,6 +141,7 @@ def main(args):
             num_inference_steps=num_inference_steps,
             generator=torch.Generator().manual_seed(int(row.seed)),
             output_type="latent" if latents_only else "np",
+            offload_after_inference=not (latents_only and pipe.stream_controlnet),
         )
         if latents_only:
             os.makedirs(os.path.dirname(latents_only) or ".", exist_ok=True)

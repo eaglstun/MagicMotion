@@ -185,10 +185,10 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
     """
 
     _optional_components = []
-    # controlnet must be in the offload chain (it runs each denoising step, feeding
-    # the transformer); the upstream CogVideoX seq omitted it. Ordered right before
-    # the transformer so module CPU-offload keeps the loop's hot models managed.
+    # Default model offload evicts ControlNet before the transformer runs.
+    # Streaming on MPS gives both denoisers independent hooks instead.
     model_cpu_offload_seq = "text_encoder->controlnet->transformer->vae"
+    stream_controlnet = False
 
     _callback_tensor_inputs = [
         "latents",
@@ -738,6 +738,7 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         controlnet_weights: Optional[
             Union[float, list, np.ndarray, torch.FloatTensor]
         ] = 1.0,
+        offload_after_inference: bool = True,
     ) -> Union[CogVideoXPipelineOutput, Tuple]:
         """
         Function invoked when calling the pipeline for generation.
@@ -793,6 +794,9 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             output_type (`str`, *optional*, defaults to `"pil"`):
                 The output format of the generate image. Choose between
                 [PIL](https://pillow.readthedocs.io/en/stable/): `PIL.Image.Image` or `np.array`.
+            offload_after_inference (`bool`, defaults to `True`):
+                Set to False only when discarding this pipeline immediately after generation.
+                This avoids copying the denoising weights back to CPU before freeing them.
             return_dict (`bool`, *optional*, defaults to `True`):
                 Whether or not to return a [`~pipelines.stable_diffusion_xl.StableDiffusionXLPipelineOutput`] instead
                 of a plain tuple.
@@ -992,9 +996,15 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                     image_rotary_emb=image_rotary_emb,
                     trajectory_hidden_states=controlnet_latents,
                     timestep=timestep,
+                    stream=self.stream_controlnet,
                     return_dict=False,
                 )[0]
-                if isinstance(controlnet_states, (tuple, list)):
+                # Cast only as the transformer consumes each control tensor.
+                # Materializing the iterator here would retain ~9 GB per step.
+                if self.stream_controlnet:
+                    dtype = self.transformer.dtype
+                    controlnet_states = (x.to(dtype=dtype) for x in controlnet_states)
+                elif isinstance(controlnet_states, (tuple, list)):
                     controlnet_states = [
                         x.to(dtype=self.transformer.dtype) for x in controlnet_states
                     ]
@@ -1078,13 +1088,16 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                 ):
                     progress_bar.update()
 
-                # Reclaim per-step MPS cache: without this, freed activation blocks
-                # accumulate against the memory watermark across steps and the run is
-                # killed a few steps in on unified-memory Macs.
-                if torch.backends.mps.is_available():
+                # Offloading repeatedly changes the allocation pattern. With
+                # both models resident the same work buffers can be reused.
+                if not self.stream_controlnet and torch.backends.mps.is_available():
                     torch.mps.empty_cache()
 
         if not output_type == "latent":
+            if self.stream_controlnet:
+                # The independent hooks keep both models resident until we
+                # explicitly make room for the VAE.
+                self.maybe_free_model_hooks()
             # Discard any padding frames that were added for CogVideoX 1.5
             latents = latents[:, additional_frames:]
             # save_tensor_as_images_with_pca(latents, "visualization/duck/output_latents")
@@ -1106,8 +1119,8 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         else:
             video = latents
 
-        # Offload all models
-        self.maybe_free_model_hooks()
+        if offload_after_inference:
+            self.maybe_free_model_hooks()
 
         if not return_dict:
             return (video,)

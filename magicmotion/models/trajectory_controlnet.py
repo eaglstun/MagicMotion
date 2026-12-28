@@ -213,6 +213,7 @@ class TrajectoryControlnet(ModelMixin, ConfigMixin, PeftAdapterMixin):
         return_dict: bool = True,
         # support trajectory
         trajectory_hidden_states: Optional[torch.Tensor] = None,
+        stream: bool = False,
     ):
         if attention_kwargs is not None:
             attention_kwargs = attention_kwargs.copy()
@@ -259,8 +260,27 @@ class TrajectoryControlnet(ModelMixin, ConfigMixin, PeftAdapterMixin):
         encoder_hidden_states = hidden_states[:, :text_seq_length]
         hidden_states = hidden_states[:, text_seq_length:]
 
-        # 3. Transformer blocks
-        controlnet_hidden_states = ()
+        # In streaming mode the paired transformer consumes each residual once.
+        # The default API still returns the complete tuple of control tensors.
+        states = self._block_states(
+            hidden_states, encoder_hidden_states, emb, image_rotary_emb,
+            num_frames, height, width,
+        )
+        if stream:
+            if return_dict:
+                raise ValueError("Streaming requires return_dict=False")
+            return (states,)
+        states = tuple(states)
+        if not return_dict:
+            return (states,)
+        return Transformer2DModelOutput(sample=states)
+
+    def _block_states(
+        self, hidden_states, encoder_hidden_states, emb, image_rotary_emb,
+        num_frames, height, width,
+    ):
+        p = self.config.patch_size
+        p_t = self.config.patch_size_t or 1
         for i, block in enumerate(self.transformer_blocks):
             if torch.is_grad_enabled() and self.gradient_checkpointing:
 
@@ -290,21 +310,9 @@ class TrajectoryControlnet(ModelMixin, ConfigMixin, PeftAdapterMixin):
                     temb=emb,
                     image_rotary_emb=image_rotary_emb,
                 )
-            p = self.config.patch_size
-            p_t = self.config.patch_size_t
-            if p_t is None:
-                p_t = 1
             if self.out_projectors is not None:
-                controlnet_hidden_states += (
-                    self.out_projectors[i](
-                        hidden_states, T=num_frames // p_t, H=height // p, W=width // p
-                    ),
+                yield self.out_projectors[i](
+                    hidden_states, T=num_frames // p_t, H=height // p, W=width // p
                 )
             else:
-                controlnet_hidden_states += (hidden_states,)
-
-        if not return_dict:
-            return (controlnet_hidden_states,)
-        return Transformer2DModelOutput(
-            sample=controlnet_hidden_states,
-        )
+                yield hidden_states

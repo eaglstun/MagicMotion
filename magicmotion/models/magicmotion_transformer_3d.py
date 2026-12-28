@@ -1,7 +1,7 @@
 import copy
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -104,7 +104,7 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
         attention_kwargs: Optional[Dict[str, Any]] = None,
         return_dict: bool = True,
         # Support Controlnet
-        controlnet_states: torch.Tensor = None,
+        controlnet_states: Optional[Iterable[torch.Tensor]] = None,
         controlnet_weights: Optional[
             Union[float, int, list, np.ndarray, torch.FloatTensor]
         ] = 1.0,
@@ -156,6 +156,7 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
 
         # 3. Transformer blocks
         diffusion_features = []
+        controls = iter(controlnet_states) if controlnet_states is not None else iter(())
         for i, block in enumerate(self.transformer_blocks):
             if torch.is_grad_enabled() and self.gradient_checkpointing:
 
@@ -186,8 +187,8 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
                     image_rotary_emb=image_rotary_emb,
                 )
 
-            if (controlnet_states is not None) and (i < len(controlnet_states)):
-                controlnet_states_block = controlnet_states[i]
+            controlnet_states_block = next(controls, None)
+            if controlnet_states_block is not None:
                 controlnet_block_weight = 1.0
                 if isinstance(
                     controlnet_weights, (list, np.ndarray)
@@ -199,6 +200,7 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
                 hidden_states = (
                     hidden_states + controlnet_states_block * controlnet_block_weight
                 )
+                del controlnet_states_block
             if return_mask and self.perception_head is not None:
                 diffusion_features.append(hidden_states)
 
@@ -288,8 +290,6 @@ class MagicMotionTransformer3DModel(CogVideoXTransformer3DModel):
             _fetch_index_file,
             _fetch_index_file_legacy,
         )
-        from diffusers.utils import _get_checkpoint_shard_files
-        from huggingface_hub.constants import HF_HUB_CACHE
 
         print(
             f"loading transformer's pretrained weights from {pretrained_model_name_or_path} ..."
