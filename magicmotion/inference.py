@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+
 import pandas as pd
 import torch
 from accelerate import init_empty_weights
@@ -22,8 +23,8 @@ from device_utils import get_device, pick_dtype, place_pipeline
 from diffusers.models import AutoencoderKLCogVideoX
 from diffusers.schedulers import CogVideoXDPMScheduler
 from diffusers.utils import export_to_video, load_image, load_video
-from models.trajectory_controlnet import TrajectoryControlnet
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
+from models.trajectory_controlnet import TrajectoryControlnet
 from pipelines.pipeline_magicmotion import MagicMotionPipeline
 from transformers import T5EncoderModel, T5Tokenizer
 
@@ -92,6 +93,10 @@ def load_pipeline(args):
         scheduler=scheduler,
     ).to(torch.bfloat16)
 
+    if device.type == "mps":
+        from models.mps_attention import enable_mps_attention
+
+        enable_mps_attention(pipe)
     place_pipeline(pipe, device)
     return pipe
 
@@ -113,7 +118,7 @@ def main(args):
     num_frames = 49
     fps = 8
 
-    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
+    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", "50"))
     for row in validation_args.itertuples(index=False):
         output_path = row.output_path
         if not latents_only:

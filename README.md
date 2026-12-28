@@ -172,11 +172,18 @@ Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Ma
 
 In a paired 10-step stage 2 test on a 64 GB M4 Max, the highest sampled MPS driver allocation fell from 44.5 GB to 32.5 GB. Loading the models, generating the clip and saving the latents took 23 min 56 s with the original settings and 23 min 6 s with streaming. The saved tensors matched exactly. These times exclude video decoding and cover one run per setting with the same input, path, prompt and seed.
 
+**Faster attention on Apple Silicon.** During BF16 inference, a Metal kernel applies rotary position embeddings to queries and keys in one pass. PyTorch still computes full attention over all text and video tokens. Both the editor and the CLI use this automatically when the Mac can compile the kernel. Otherwise they keep the standard Diffusers processor.
+
+On the 64 GB M4 Max, median time for one full-size attention layer fell from 1,219 to 1,173 ms across eight calls per setting. In a separate two-step stage 2 preview with streaming enabled, the time from model loading through latent export fell from 349 to 339 seconds. The saved tensors matched byte for byte. That preview comparison used one run per setting and excluded video decoding.
+
+To test your Mac, run `.venv/bin/python tests/benchmark_mps_attention.py` with the stage 2 checkpoint installed. It checks that the text and video outputs match exactly, then times one full-size attention layer with synthetic inputs.
+
 | Variable                          | Effect                                                            |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
 | `MAGICMOTION_STEPS`               | CLI step count and editor slider default (normally `50`).          |
 | `MAGICMOTION_STREAM_CONTROL`      | Use `1` to force MPS streaming or `0` for the original offload order. Explicit offload flags take priority. |
+| `MAGICMOTION_MPS_ATTENTION`       | Set to `0` before launching to use standard Diffusers attention on MPS. |
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |
