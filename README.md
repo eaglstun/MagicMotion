@@ -168,6 +168,22 @@ Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Ma
 | 20 | 45 min 55 s | More detail in the leaves and reflections |
 | 50 | ~2 h 24 min | Full run at the default step count |
 
+**Denoising cache for previews.** Choose at least 8 steps and tick **Reuse stable denoising predictions** in the editor, or run `MAGICMOTION_DENOISING_CACHE=1 bash run_mask_mps.sh 10`. The editor, mask launcher and CSV runner add `_cached` to preview filenames. Paths you set explicitly for saved latents stay unchanged. Leave caching off for final renders because it can change motion and detail.
+
+In one ten-step stage 2 test on a 64 GB M4 Max, caching skipped both networks on steps 6 and 8. Time from model loading through latent export fell from 22 min 50 s to 17 min 54 s, excluding video decoding. Both clips used the same unicorn image, path, prompt and seed. The float moved to the right in both clips, with visible differences in the water reflections.
+
+The cache lasts for one render. The scheduler can reuse its clean video estimate for one step when the relative L2 change is below 20% for every video in the batch. It always runs both networks on the first three steps, the first and last fifth of the run, and the step after each reuse. Every scheduler update still runs. Caching requires CogVideoX DPM with velocity prediction, fixed guidance and no step callbacks.
+
+**Reduce guidance for faster previews.** Try 20 steps and tick **Reduce guidance for faster previews** in the editor. This works with or without **Reuse stable denoising predictions**. To try both options with the mask launcher, run
+
+```bash
+MAGICMOTION_CFG_CUTOFF=1 MAGICMOTION_DENOISING_CACHE=1 bash run_mask_mps.sh 20
+```
+
+Classifier-free guidance (CFG) normally processes two versions of each video together. Starting at step 8, MagicMotion checks how much the extra prediction changes the estimated clean video. If the relative L2 difference falls below 12% for every video in the batch, later evaluations use only the positive prompt. The cutoff requires at least 9 steps, fixed guidance above 1, CogVideoX DPM velocity prediction and no step callbacks. The editor and launchers add `_cfg_cutoff` to preview filenames. Leave it off for final renders if prompt details matter, especially when using a negative prompt, which stops applying after the switch.
+
+In a pair of 20-step stage 2 renders on a 64 GB M4 Max, the unicorn clip took 38 min 12 s with caching alone and 29 min 11 s with both options, including decoding. Both runs reused five predictions. Guidance ended after step 8 in the second run. The float followed a similar path, with small differences in the reflections. The speedup depends on when the cutoff triggers.
+
 **How the Mac saves memory.** On Macs where MPS recommends a working set of at least 48 GiB, both denoising models stay on the GPU during the loop. ControlNet passes each layer’s output directly to the matching transformer layer. This frees each output as soon as the transformer has used it. Smaller Macs and PyTorch builds without a working-set estimate keep the original offload order.
 
 In a paired 10-step stage 2 test on a 64 GB M4 Max, the highest sampled MPS driver allocation fell from 44.5 GB to 32.5 GB. Loading the models, generating the clip and saving the latents took 23 min 56 s with the original settings and 23 min 6 s with streaming. The saved tensors matched exactly. These times exclude video decoding and cover one run per setting with the same input, path, prompt and seed.
@@ -182,12 +198,21 @@ In a two-step stage 2 render with streaming enabled, full attention took 330 sec
 
 Run `.venv/bin/python tests/benchmark_mps_attention.py` with the stage 2 checkpoint installed to repeat the benchmark. It uses synthetic inputs, checks that full attention matches Diffusers exactly and times eight calls per setting.
 
+**Feed-forward layers on the M4 Max.** The editor and CLI use Metal for both feed-forward projections in ControlNet and the transformer. The first projection applies the GELU activation before writing its output, saving a large intermediate tensor. At startup, both projections must match PyTorch exactly on a test input. Other GPUs, unsupported shapes and failed checks keep the standard Diffusers layers.
+
+On a 64 GB M4 Max, median feed-forward layer time fell from 484 ms to 456 ms across eight calls per setting. Run `.venv/bin/python tests/benchmark_mps_feed_forward.py` with the stage 2 checkpoint installed to repeat the test. It uses synthetic input, checks that both kernels ran and compares the output with Diffusers.
+
+In two pairs of two-step stage 2 renders, the highest sampled MPS driver allocation fell from 31.4 GB to 30.0 GB both times. All four latent tensors matched byte for byte. Time savings varied with run order. Metal saved 42 seconds in the first pair and less than a second when we reversed the order. These timings include model loading through latent export and exclude video decoding.
+
 | Variable                          | Effect                                                            |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
 | `MAGICMOTION_STEPS`               | CLI step count and editor slider default (normally `50`).          |
+| `MAGICMOTION_DENOISING_CACHE`     | Set to `1` for approximate denoising previews with 8 or more steps. Off by default. |
+| `MAGICMOTION_CFG_CUTOFF`          | Set to `1` to allow early guidance cutoff for previews with 9 or more steps. Off by default. |
 | `MAGICMOTION_STREAM_CONTROL`      | Use `1` to force MPS streaming or `0` for the original offload order. Explicit offload flags take priority. |
 | `MAGICMOTION_MPS_ATTENTION`       | Use `1` for full attention (default), `windowed` for an approximate preview or `0` for standard Diffusers attention. |
+| `MAGICMOTION_MPS_FF`              | Set to `0` to disable Metal feed-forward acceleration independently of attention. |
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |
