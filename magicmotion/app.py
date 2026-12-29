@@ -359,13 +359,16 @@ def fn_vis_traj(traj_list, num_frames=49):
 
 
 def model_run(
-    prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *, windowed=None
+    prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *,
+    windowed=None, denoising_cache=None,
 ):
     global pipe, predictor
     if not os.path.isfile(traj_video_path):
         raise gr.Error('Visualize a trajectory or load an example first.')
     if windowed is None:
         windowed = os.environ.get("MAGICMOTION_MPS_ATTENTION") == "windowed"
+    if denoising_cache is None:
+        denoising_cache = os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1"
     if pipe is None:
         predictor = None
         reclaim_memory(get_device())
@@ -396,6 +399,7 @@ def model_run(
             **pipeline_args,
             num_frames=num_frames,
             num_inference_steps=num_inference_steps,
+            denoising_cache=denoising_cache,
             generator=torch.Generator().manual_seed(seed),
             output_type="latent" if separate_decode else "np",
             offload_after_inference=not (separate_decode and pipe.stream_controlnet),
@@ -406,17 +410,20 @@ def model_run(
             pipe = None
             reclaim_memory(device)
 
+    suffix = "_windowed" if windowed and separate_decode else ""
+    if denoising_cache:
+        suffix += "_cached"
+    stem, extension = os.path.splitext(output_path)
+    video_path = f"{stem}{suffix}{extension}"
     if separate_decode:
         from decode_saved_latents import decode_with_cpu_fallback
 
-        suffix = "_windowed" if windowed else ""
         latents_path = f"samples/app/latents_{num_inference_steps}steps{suffix}.pt"
         torch.save(result.frames.cpu(), latents_path)
-        video_path = "samples/app/output_windowed.mp4" if windowed else output_path
         decode_with_cpu_fallback(latents_path, video_path, fps=fps, device=device)
-        return video_path
-    export_to_video(result.frames[0], output_path, fps=fps)
-    return output_path
+    else:
+        export_to_video(result.frames[0], video_path, fps=fps)
+    return video_path
 
 
 def add_provided_example(example_name):
@@ -553,6 +560,12 @@ def main(args):
                         ),
                         info="Approximate motion and detail. Leave off for final renders.",
                     )
+                    denoising_cache = gr.Checkbox(
+                        label="Reuse stable denoising predictions",
+                        value=os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1",
+                        visible=not model_args.use_dynamic_cfg,
+                        info="Optional preview for 8 or more steps. Motion and details may change.",
+                    )
                     start = gr.Button(value="Generate", visible=True)
                 with gr.Column():
                     gen_video = gr.Video(
@@ -611,13 +624,15 @@ def main(args):
             outputs=[vis_traj],
         )
 
-        def generate(prompt, seed, steps, windowed):
-            return model_run(prompt, seed, steps, windowed=windowed)
+        def generate(prompt, seed, steps, windowed, denoising_cache):
+            return model_run(
+                prompt, seed, steps, windowed=windowed, denoising_cache=denoising_cache
+            )
 
         start.click(
             fn=generate,
             api_name="model_run",
-            inputs=[prompt, seed, steps, windowed],
+            inputs=[prompt, seed, steps, windowed, denoising_cache],
             outputs=gen_video,
         )
         gr.Markdown(article)

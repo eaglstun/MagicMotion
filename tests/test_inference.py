@@ -147,23 +147,51 @@ class InferenceTests(unittest.TestCase):
                 )
             decode.assert_called_once()
 
+    @staticmethod
+    def make_render_args(root, rows=1):
+        csv = root / "input.csv"
+        video = root / "clip.mp4"
+        video.touch()
+        header = "validation_prompt,validation_images,validation_trajectory_maps,output_path,controlnet_weights,seed\n"
+        row = f"demo,image.png,map.mp4,{video},1,42\n"
+        csv.write_text(header + row * rows)
+        return SimpleNamespace(
+            validation_args_csv=str(csv),
+            num_validation_videos=1,
+            guidance_scale=6,
+            use_dynamic_cfg=False,
+            height=480,
+            width=720,
+        )
+
+    def test_cached_preview_uses_a_separate_csv_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.make_render_args(root)
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(inference, "load_pipeline") as load,
+                patch.object(inference, "load_image"),
+                patch.object(inference, "load_video"),
+                patch.object(inference, "export_to_video") as export,
+            ):
+                pipe = load.return_value
+                inference.main(args)
+                pipe.assert_not_called()
+                os.environ["MAGICMOTION_DENOISING_CACHE"] = "1"
+                inference.main(args)
+                self.assertTrue(pipe.call_args.kwargs["denoising_cache"])
+                preview = root / "clip_cached.mp4"
+                self.assertEqual(export.call_args.args[1], str(preview))
+                preview.touch()
+                inference.main(args)
+                pipe.assert_called_once()
+                export.assert_called_once()
+
     def test_latents_only_preserves_batch_and_rejects_multiple_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            csv = root / "input.csv"
-            video = root / "existing.mp4"
-            video.touch()
-            header = "validation_prompt,validation_images,validation_trajectory_maps,output_path,controlnet_weights,seed\n"
-            row = f"demo,image.png,map.mp4,{video},1,42\n"
-            csv.write_text(header + row)
-            args = SimpleNamespace(
-                validation_args_csv=str(csv),
-                num_validation_videos=1,
-                guidance_scale=6,
-                use_dynamic_cfg=False,
-                height=480,
-                width=720,
-            )
+            args = self.make_render_args(root)
             output = root / "latents.pt"
             frames = torch.randn(1, 2, 4, 8, 8)
             with (
@@ -182,7 +210,7 @@ class InferenceTests(unittest.TestCase):
                 torch.testing.assert_close(
                     torch.load(output, weights_only=True), frames
                 )
-                csv.write_text(header + row + row)
+                args = self.make_render_args(root, rows=2)
                 with self.assertRaisesRegex(ValueError, "exactly one CSV row"):
                     inference.main(args)
                 load.assert_called_once()

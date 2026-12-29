@@ -36,6 +36,7 @@ from diffusers.video_processor import VideoProcessor
 from diffusers.pipelines.cogvideo.pipeline_output import CogVideoXPipelineOutput
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
 from models.trajectory_controlnet import TrajectoryControlnet
+from .denoising_cache import cached_velocity, can_reuse
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -739,6 +740,7 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             Union[float, list, np.ndarray, torch.FloatTensor]
         ] = 1.0,
         offload_after_inference: bool = True,
+        denoising_cache: bool = False,
     ) -> Union[CogVideoXPipelineOutput, Tuple]:
         """
         Function invoked when calling the pipeline for generation.
@@ -794,6 +796,10 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             output_type (`str`, *optional*, defaults to `"pil"`):
                 The output format of the generate image. Choose between
                 [PIL](https://pillow.readthedocs.io/en/stable/): `PIL.Image.Image` or `np.array`.
+            denoising_cache (`bool`, defaults to `False`):
+                Allow approximate reuse of a stable clean prediction for one interior step.
+                Requires at least eight CogVideoX DPM velocity steps with fixed guidance
+                and no step callback. The cache is local to this call.
             offload_after_inference (`bool`, defaults to `True`):
                 Set to False only when discarding this pipeline immediately after generation.
                 This avoids copying the denoising weights back to CPU before freeing them.
@@ -962,6 +968,19 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             len(timesteps) - num_inference_steps * self.scheduler.order, 0
         )
 
+        # A callback may replace latents or prompt embeddings. Never reuse a
+        # prediction across changes to conditioning or guidance.
+        cache_enabled = (
+            denoising_cache
+            and len(timesteps) >= 8
+            and isinstance(self.scheduler, CogVideoXDPMScheduler)
+            and self.scheduler.config.prediction_type == "v_prediction"
+            and not use_dynamic_cfg
+            and callback_on_step_end is None
+        )
+        reuse = False
+        cache_hits = 0
+
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             # for DPM-solver++
             old_pred_original_sample = None
@@ -969,89 +988,95 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                 if self.interrupt:
                     continue
 
-                latent_model_input = (
-                    torch.cat([latents] * 2) if do_classifier_free_guidance else latents
-                )
-                latent_model_input = self.scheduler.scale_model_input(
-                    latent_model_input, t
-                )
-
-                latent_image_input = (
-                    torch.cat([image_latents] * 2)
-                    if do_classifier_free_guidance
-                    else image_latents
-                )
-                latent_model_input = torch.cat(
-                    [latent_model_input, latent_image_input], dim=2
-                )
-
-                # broadcast to batch dimension in a way that's compatible with ONNX/Core ML
-                timestep = t.expand(latent_model_input.shape[0])
-
-                controlnet_states = self.controlnet(
-                    hidden_states=latent_model_input[
-                        :, :, : latent_model_input.shape[2] // 2, :, :
-                    ],
-                    encoder_hidden_states=prompt_embeds,
-                    image_rotary_emb=image_rotary_emb,
-                    trajectory_hidden_states=controlnet_latents,
-                    timestep=timestep,
-                    stream=self.stream_controlnet,
-                    return_dict=False,
-                )[0]
-                # Cast only as the transformer consumes each control tensor.
-                # Materializing the iterator here would retain ~9 GB per step.
-                if self.stream_controlnet:
-                    dtype = self.transformer.dtype
-                    controlnet_states = (x.to(dtype=dtype) for x in controlnet_states)
-                elif isinstance(controlnet_states, (tuple, list)):
-                    controlnet_states = [
-                        x.to(dtype=self.transformer.dtype) for x in controlnet_states
-                    ]
+                if reuse:
+                    noise_pred = cached_velocity(
+                        latents, old_pred_original_sample, self.scheduler.alphas_cumprod[t]
+                    )
+                    cache_hits += 1
                 else:
-                    controlnet_states = controlnet_states.to(
-                        dtype=self.transformer.dtype
+                    latent_model_input = (
+                        torch.cat([latents] * 2) if do_classifier_free_guidance else latents
+                    )
+                    latent_model_input = self.scheduler.scale_model_input(
+                        latent_model_input, t
                     )
 
-                # predict noise model_output
-                noise_pred, _ = self.transformer(
-                    hidden_states=latent_model_input,
-                    encoder_hidden_states=prompt_embeds,
-                    timestep=timestep,
-                    ofs=ofs_emb,
-                    image_rotary_emb=image_rotary_emb,
-                    attention_kwargs=attention_kwargs,
-                    controlnet_states=controlnet_states,
-                    controlnet_weights=controlnet_weights,
-                    # The sampler only consumes noise. Retaining all 42 block
-                    # outputs for an unused segmentation mask costs ~9 GB.
-                    return_mask=False,
-                    return_dict=False,
-                )
-                del controlnet_states
-                noise_pred = noise_pred.float()
+                    latent_image_input = (
+                        torch.cat([image_latents] * 2)
+                        if do_classifier_free_guidance
+                        else image_latents
+                    )
+                    latent_model_input = torch.cat(
+                        [latent_model_input, latent_image_input], dim=2
+                    )
 
-                # perform guidance
-                if use_dynamic_cfg:
-                    self._guidance_scale = 1 + guidance_scale * (
-                        (
-                            1
-                            - math.cos(
-                                math.pi
-                                * (
-                                    (num_inference_steps - t.item())
-                                    / num_inference_steps
-                                )
-                                ** 5.0
-                            )
+                    # broadcast to batch dimension in a way that's compatible with ONNX/Core ML
+                    timestep = t.expand(latent_model_input.shape[0])
+
+                    controlnet_states = self.controlnet(
+                        hidden_states=latent_model_input[
+                            :, :, : latent_model_input.shape[2] // 2, :, :
+                        ],
+                        encoder_hidden_states=prompt_embeds,
+                        image_rotary_emb=image_rotary_emb,
+                        trajectory_hidden_states=controlnet_latents,
+                        timestep=timestep,
+                        stream=self.stream_controlnet,
+                        return_dict=False,
+                    )[0]
+                    # Cast only as the transformer consumes each control tensor.
+                    # Materializing the iterator here would retain ~9 GB per step.
+                    if self.stream_controlnet:
+                        dtype = self.transformer.dtype
+                        controlnet_states = (x.to(dtype=dtype) for x in controlnet_states)
+                    elif isinstance(controlnet_states, (tuple, list)):
+                        controlnet_states = [
+                            x.to(dtype=self.transformer.dtype) for x in controlnet_states
+                        ]
+                    else:
+                        controlnet_states = controlnet_states.to(
+                            dtype=self.transformer.dtype
                         )
-                        / 2
+
+                    # predict noise model_output
+                    noise_pred, _ = self.transformer(
+                        hidden_states=latent_model_input,
+                        encoder_hidden_states=prompt_embeds,
+                        timestep=timestep,
+                        ofs=ofs_emb,
+                        image_rotary_emb=image_rotary_emb,
+                        attention_kwargs=attention_kwargs,
+                        controlnet_states=controlnet_states,
+                        controlnet_weights=controlnet_weights,
+                        # The sampler only consumes noise. Retaining all 42 block
+                        # outputs for an unused segmentation mask costs ~9 GB.
+                        return_mask=False,
+                        return_dict=False,
                     )
-                if do_classifier_free_guidance:
-                    noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
-                    noise_pred = noise_pred_uncond + self.guidance_scale * (
-                        noise_pred_text - noise_pred_uncond
-                    )
+                    del controlnet_states
+                    noise_pred = noise_pred.float()
+
+                    # perform guidance
+                    if use_dynamic_cfg:
+                        self._guidance_scale = 1 + guidance_scale * (
+                            (
+                                1
+                                - math.cos(
+                                    math.pi
+                                    * (
+                                        (num_inference_steps - t.item())
+                                        / num_inference_steps
+                                    )
+                                    ** 5.0
+                                )
+                            )
+                            / 2
+                        )
+                    if do_classifier_free_guidance:
+                        noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
+                        noise_pred = noise_pred_uncond + self.guidance_scale * (
+                            noise_pred_text - noise_pred_uncond
+                        )
 
                 # compute the previous noisy sample x_t -> x_t-1
                 if not isinstance(self.scheduler, CogVideoXDPMScheduler):
@@ -1059,6 +1084,7 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                         noise_pred, t, latents, **extra_step_kwargs, return_dict=False
                     )[0]
                 else:
+                    previous_clean = old_pred_original_sample
                     latents, old_pred_original_sample = self.scheduler.step(
                         noise_pred,
                         old_pred_original_sample,
@@ -1068,6 +1094,12 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                         **extra_step_kwargs,
                         return_dict=False,
                     )
+                    # The solver already stores the clean prediction. Reuse
+                    # that tensor once, then always run both networks again.
+                    reuse = cache_enabled and not reuse and can_reuse(
+                        previous_clean, old_pred_original_sample, i + 1, len(timesteps)
+                    )
+                    del previous_clean
                 latents = latents.to(prompt_embeds.dtype)
 
                 # call the callback, if provided
@@ -1092,6 +1124,9 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                 # both models resident the same work buffers can be reused.
                 if not self.stream_controlnet and torch.backends.mps.is_available():
                     torch.mps.empty_cache()
+
+        if denoising_cache:
+            print(f"[ MagicMotion ] Reused clean predictions on {cache_hits}/{len(timesteps)} steps")
 
         if not output_type == "latent":
             if self.stream_controlnet:

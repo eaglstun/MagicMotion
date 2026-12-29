@@ -22,6 +22,9 @@ NAME="$(basename "$CSV" .csv)_${STEPS}steps"
 if [[ "${MAGICMOTION_MPS_ATTENTION:-}" == "windowed" ]]; then
   NAME="${NAME}_windowed"
 fi
+if [[ "${MAGICMOTION_DENOISING_CACHE:-}" == "1" ]]; then
+  NAME="${NAME}_cached"
+fi
 LATENTS="samples/latents_mask_${NAME}.pt"
 OUT="samples/demo/stage1/${NAME}_mps.mp4"
 

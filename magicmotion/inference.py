@@ -121,9 +121,13 @@ def main(args):
     fps = 8
 
     num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", "50"))
+    denoising_cache = os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1"
     for row in validation_args.itertuples(index=False):
         output_path = row.output_path
         if not latents_only:
+            if denoising_cache:
+                stem, extension = os.path.splitext(output_path)
+                output_path = f"{stem}_cached{extension}"
             if os.path.exists(output_path):
                 print(f"Output path {output_path} already exists. Skipping.")
                 continue
@@ -141,6 +145,7 @@ def main(args):
             controlnet_weights=float(row.controlnet_weights),
             num_frames=num_frames,
             num_inference_steps=num_inference_steps,
+            denoising_cache=denoising_cache,
             generator=torch.Generator().manual_seed(int(row.seed)),
             output_type="latent" if latents_only else "np",
             offload_after_inference=not (latents_only and pipe.stream_controlnet),
