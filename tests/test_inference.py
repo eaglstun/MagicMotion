@@ -164,7 +164,7 @@ class InferenceTests(unittest.TestCase):
             width=720,
         )
 
-    def test_cached_preview_uses_a_separate_csv_output(self):
+    def test_preview_options_use_separate_csv_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             args = self.make_render_args(root)
@@ -178,15 +178,24 @@ class InferenceTests(unittest.TestCase):
                 pipe = load.return_value
                 inference.main(args)
                 pipe.assert_not_called()
-                os.environ["MAGICMOTION_DENOISING_CACHE"] = "1"
-                inference.main(args)
-                self.assertTrue(pipe.call_args.kwargs["denoising_cache"])
-                preview = root / "clip_cached.mp4"
-                self.assertEqual(export.call_args.args[1], str(preview))
-                preview.touch()
-                inference.main(args)
-                pipe.assert_called_once()
-                export.assert_called_once()
+                for cache, cutoff, filename in [
+                    (True, False, "clip_cached.mp4"),
+                    (False, True, "clip_cfg_cutoff.mp4"),
+                    (True, True, "clip_cached_cfg_cutoff.mp4"),
+                ]:
+                    pipe.reset_mock()
+                    export.reset_mock()
+                    os.environ["MAGICMOTION_DENOISING_CACHE"] = "1" if cache else "0"
+                    os.environ["MAGICMOTION_CFG_CUTOFF"] = "1" if cutoff else "0"
+                    inference.main(args)
+                    self.assertEqual(pipe.call_args.kwargs["denoising_cache"], cache)
+                    self.assertEqual(pipe.call_args.kwargs["cfg_cutoff"], cutoff)
+                    preview = root / filename
+                    self.assertEqual(export.call_args.args[1], str(preview))
+                    preview.touch()
+                    inference.main(args)
+                    pipe.assert_called_once()
+                    export.assert_called_once()
 
     def test_latents_only_preserves_batch_and_rejects_multiple_rows(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -36,7 +36,7 @@ from diffusers.video_processor import VideoProcessor
 from diffusers.pipelines.cogvideo.pipeline_output import CogVideoXPipelineOutput
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
 from models.trajectory_controlnet import TrajectoryControlnet
-from .denoising_cache import cached_velocity, can_reuse
+from .denoising_cache import cached_velocity, can_end_guidance, can_reuse
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -741,6 +741,7 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         ] = 1.0,
         offload_after_inference: bool = True,
         denoising_cache: bool = False,
+        cfg_cutoff: bool = False,
     ) -> Union[CogVideoXPipelineOutput, Tuple]:
         """
         Function invoked when calling the pipeline for generation.
@@ -800,6 +801,11 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                 Allow approximate reuse of a stable clean prediction for one interior step.
                 Requires at least eight CogVideoX DPM velocity steps with fixed guidance
                 and no step callback. The cache is local to this call.
+            cfg_cutoff (`bool`, defaults to `False`):
+                After at least eight steps, allow positive-prompt-only predictions
+                when guidance has little effect on every video. Requires fixed CFG,
+                CogVideoX DPM velocity prediction and no step callback. Independent
+                of denoising_cache. Negative prompts stop applying after cutoff.
             offload_after_inference (`bool`, defaults to `True`):
                 Set to False only when discarding this pipeline immediately after generation.
                 This avoids copying the denoising weights back to CPU before freeing them.
@@ -968,16 +974,18 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             len(timesteps) - num_inference_steps * self.scheduler.order, 0
         )
 
-        # A callback may replace latents or prompt embeddings. Never reuse a
-        # prediction across changes to conditioning or guidance.
-        cache_enabled = (
-            denoising_cache
+        # Both preview options assume fixed conditioning and guidance. A
+        # callback can replace latents or prompt embeddings between steps.
+        preview_supported = (
+            (denoising_cache or cfg_cutoff)
             and len(timesteps) >= 8
             and isinstance(self.scheduler, CogVideoXDPMScheduler)
             and self.scheduler.config.prediction_type == "v_prediction"
             and not use_dynamic_cfg
             and callback_on_step_end is None
         )
+        cache_enabled = preview_supported and denoising_cache
+        cutoff_enabled = preview_supported and cfg_cutoff
         reuse = False
         cache_hits = 0
 
@@ -1077,6 +1085,20 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                         noise_pred = noise_pred_uncond + self.guidance_scale * (
                             noise_pred_text - noise_pred_uncond
                         )
+                        if (
+                            cutoff_enabled
+                            and 8 <= i + 1 < len(timesteps)
+                            and can_end_guidance(
+                                latents, noise_pred, noise_pred_text,
+                                self.scheduler.alphas_cumprod[t],
+                            )
+                        ):
+                            # This step keeps its guided prediction. Subsequent
+                            # evaluations need only the positive half of the batch.
+                            do_classifier_free_guidance = False
+                            prompt_embeds = prompt_embeds.chunk(2)[1]
+                            controlnet_latents = controlnet_latents.chunk(2)[1]
+                            print(f"[ MagicMotion ] Ended CFG after step {i + 1}/{len(timesteps)}")
 
                 # compute the previous noisy sample x_t -> x_t-1
                 if not isinstance(self.scheduler, CogVideoXDPMScheduler):

@@ -1,8 +1,19 @@
-"""Optional one-step reuse of CogVideoX DPM's predicted clean video."""
+"""Preview decisions based on CogVideoX DPM's predicted clean video."""
 
 import math
 
 import torch
+
+
+def can_end_guidance(latents, guided, positive, alpha):
+    """Check how much dropping CFG would change each clean video estimate."""
+    # For velocity prediction, x0 = sqrt(alpha) * x_t - sigma * v.
+    # Only the velocity term changes when switching to the positive prompt.
+    sigma = (1 - alpha).sqrt()
+    clean = alpha.sqrt() * latents.float() - sigma * guided
+    norm = torch.linalg.vector_norm(clean.flatten(1), dim=1)
+    delta = sigma * torch.linalg.vector_norm((guided - positive).flatten(1), dim=1)
+    return bool((torch.isfinite(norm) & (delta < 0.12 * norm)).all())
 
 
 def can_reuse(previous, current, next_index, steps):

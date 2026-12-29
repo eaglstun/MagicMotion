@@ -360,7 +360,7 @@ def fn_vis_traj(traj_list, num_frames=49):
 
 def model_run(
     prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *,
-    windowed=None, denoising_cache=None,
+    windowed=None, denoising_cache=None, cfg_cutoff=None,
 ):
     global pipe, predictor
     if not os.path.isfile(traj_video_path):
@@ -369,6 +369,8 @@ def model_run(
         windowed = os.environ.get("MAGICMOTION_MPS_ATTENTION") == "windowed"
     if denoising_cache is None:
         denoising_cache = os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1"
+    if cfg_cutoff is None:
+        cfg_cutoff = os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1"
     if pipe is None:
         predictor = None
         reclaim_memory(get_device())
@@ -400,6 +402,7 @@ def model_run(
             num_frames=num_frames,
             num_inference_steps=num_inference_steps,
             denoising_cache=denoising_cache,
+            cfg_cutoff=cfg_cutoff,
             generator=torch.Generator().manual_seed(seed),
             output_type="latent" if separate_decode else "np",
             offload_after_inference=not (separate_decode and pipe.stream_controlnet),
@@ -413,6 +416,8 @@ def model_run(
     suffix = "_windowed" if windowed and separate_decode else ""
     if denoising_cache:
         suffix += "_cached"
+    if cfg_cutoff:
+        suffix += "_cfg_cutoff"
     stem, extension = os.path.splitext(output_path)
     video_path = f"{stem}{suffix}{extension}"
     if separate_decode:
@@ -566,6 +571,12 @@ def main(args):
                         visible=not model_args.use_dynamic_cfg,
                         info="Optional preview for 8 or more steps. Motion and details may change.",
                     )
+                    cfg_cutoff = gr.Checkbox(
+                        label="Reduce guidance for faster previews",
+                        value=os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1",
+                        visible=not model_args.use_dynamic_cfg and model_args.guidance_scale > 1,
+                        info="For 9 or more steps. May weaken prompt details after step 8.",
+                    )
                     start = gr.Button(value="Generate", visible=True)
                 with gr.Column():
                     gen_video = gr.Video(
@@ -624,15 +635,16 @@ def main(args):
             outputs=[vis_traj],
         )
 
-        def generate(prompt, seed, steps, windowed, denoising_cache):
+        def generate(prompt, seed, steps, windowed, denoising_cache, cfg_cutoff=False):
             return model_run(
-                prompt, seed, steps, windowed=windowed, denoising_cache=denoising_cache
+                prompt, seed, steps, windowed=windowed,
+                denoising_cache=denoising_cache, cfg_cutoff=cfg_cutoff,
             )
 
         start.click(
             fn=generate,
             api_name="model_run",
-            inputs=[prompt, seed, steps, windowed, denoising_cache],
+            inputs=[prompt, seed, steps, windowed, denoising_cache, cfg_cutoff],
             outputs=gen_video,
         )
         gr.Markdown(article)
