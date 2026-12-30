@@ -11,7 +11,12 @@ import torch
 from diffusers.schedulers import CogVideoXDDIMScheduler, CogVideoXDPMScheduler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "magicmotion"))
-from pipelines.denoising_cache import cached_velocity, can_end_guidance, can_reuse
+from pipelines.denoising_cache import (
+    cached_velocity,
+    can_end_guidance,
+    can_reuse,
+    reuse_steps,
+)
 from pipelines.pipeline_magicmotion import MagicMotionPipeline
 
 
@@ -91,7 +96,7 @@ class GuidanceCutoffTests(unittest.TestCase):
 
     def test_cutoff_preserves_positive_batch_and_resets_between_renders(self):
         pipe = tiny_pipeline(prompts=(0.05, 0.1))
-        for cache in (False, True):
+        for cache, evaluations in [(False, 20), (True, 14), ("adaptive", 13)]:
             with self.subTest(cache=cache):
                 for model in (pipe.controlnet, pipe.transformer):
                     model.reset_mock()
@@ -101,7 +106,7 @@ class GuidanceCutoffTests(unittest.TestCase):
                 expected = torch.tensor([0.505, 0.51]).view(2, 1, 1, 1, 1)
                 torch.testing.assert_close(frames, expected.expand_as(frames))
                 for model in (pipe.controlnet, pipe.transformer):
-                    self.assertEqual(model.call_count, 14 if cache else 20)
+                    self.assertEqual(model.call_count, evaluations)
                     for call in model.call_args_list:
                         self.check_batch(pipe, model, call.kwargs)
                 pipe.transformer.reset_mock()
@@ -162,17 +167,97 @@ class GuidanceCutoffTests(unittest.TestCase):
 class DenoisingCacheTests(unittest.TestCase):
     def test_reuse_requires_stability_across_the_batch(self):
         current = torch.ones(2, 10)
-        self.assertTrue(can_reuse(current * 0.9, current, 4, 10))
+        self.assertIs(can_reuse(current * 0.9, current, 4, 10), True)
         previous = current.clone()
         previous[1] *= 0.75
-        self.assertFalse(can_reuse(previous, current, 4, 10))
-        self.assertFalse(can_reuse(None, current, 4, 10))
-        self.assertFalse(can_reuse(current, current * 0, 4, 10))
-        self.assertFalse(can_reuse(current, current * float("nan"), 4, 10))
-        for index in (0, 1, 2, 8, 9):
-            self.assertFalse(can_reuse(current, current, index, 10))
-        for index in (9, 40):
-            self.assertFalse(can_reuse(current, current, index, 50))
+        for adaptive in (False, True):
+            for old, new in [
+                (previous, current),
+                (None, current),
+                (current, current * 0),
+                (current, current * float("nan")),
+                (current, current * float("inf")),
+            ]:
+                self.assertEqual(reuse_steps(old, new, 4, 10, adaptive=adaptive), 0)
+            for steps, index in [
+                (10, 0),
+                (10, 1),
+                (10, 2),
+                (10, 8),
+                (10, 9),
+                (50, 9),
+                (50, 40),
+            ]:
+                self.assertEqual(
+                    reuse_steps(current, current, index, steps, adaptive=adaptive), 0
+                )
+
+    def test_adaptive_budget_uses_worst_video_and_respects_final_margin(self):
+        current = torch.ones(2, 10)
+        previous = current * 0.95
+
+        def budget(index=10, elapsed=1):
+            return reuse_steps(
+                previous, current, index, 50, adaptive=True, elapsed=elapsed
+            )
+
+        self.assertEqual(budget(), 2)
+        self.assertEqual(budget(38), 2)
+        self.assertEqual(budget(39), 1)
+        previous[1] = 0.85
+        self.assertEqual(budget(), 1)
+        self.assertEqual(budget(elapsed=2), 2)
+        previous[1] = 0.75
+        self.assertEqual(budget(elapsed=3), 0)
+
+    def test_adaptive_forces_refresh_after_two_hits_and_resets_each_render(self):
+        pipe = tiny_pipeline()
+        baseline, rng = render(pipe, 50)
+        expected = [*range(10), *range(12, 40, 3), *range(40, 50)]
+        for _ in range(2):
+            for model in (pipe.controlnet, pipe.transformer):
+                model.reset_mock()
+            frames, state = render(pipe, 50, denoising_cache="adaptive")
+            self.assertTrue(torch.equal(state, rng))
+            torch.testing.assert_close(frames, baseline)
+            for model in (pipe.controlnet, pipe.transformer):
+                calls = [int(c.kwargs["timestep"][0]) for c in model.call_args_list]
+                self.assertEqual(calls, pipe.scheduler.timesteps[expected].tolist())
+
+    def test_adaptive_preserves_cutoff_checks_while_guidance_is_needed(self):
+        pipe = tiny_pipeline()
+        expected, rng = render(pipe, 20, denoising_cache=True, cfg_cutoff=True)
+        calls = [int(c.kwargs["timestep"][0]) for c in pipe.transformer.call_args_list]
+        pipe.transformer.reset_mock()
+        actual, state = render(pipe, 20, denoising_cache="adaptive", cfg_cutoff=True)
+        self.assertTrue(torch.equal(state, rng))
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertEqual(
+            calls,
+            [int(c.kwargs["timestep"][0]) for c in pipe.transformer.call_args_list],
+        )
+
+    def test_adaptive_refreshes_immediately_after_a_large_change(self):
+        pipe = tiny_pipeline()
+        predict = pipe.transformer.side_effect
+
+        def change_prompt(**inputs):
+            if inputs["timestep"][0] <= 699:
+                inputs["encoder_hidden_states"] = inputs["encoder_hidden_states"] * 4
+            return predict(**inputs)
+
+        pipe.transformer.side_effect = change_prompt
+        render(pipe, 20, denoising_cache="adaptive")
+        # Steps 5 and 6 reused the stable prediction from step 4. Step 7
+        # detects a jump, so step 8 must be fresh even after a long interval.
+        calls = [int(c.kwargs["timestep"][0]) for c in pipe.transformer.call_args_list]
+        self.assertEqual(calls[:7], [999, 949, 899, 849, 699, 649, 499])
+
+    def test_invalid_mode_does_not_enable_approximate_render(self):
+        pipe = tiny_pipeline()
+        with self.assertRaisesRegex(ValueError, "denoising_cache"):
+            render(pipe, denoising_cache="off")
+        pipe.transformer.assert_not_called()
 
     def test_velocity_tracks_the_current_noisy_sample(self):
         noisy = torch.randn(2, 3, 4, dtype=torch.bfloat16)
@@ -209,19 +294,21 @@ class DenoisingCacheTests(unittest.TestCase):
 
     def test_ineligible_runs_stay_fresh(self):
         callback = Mock(return_value={})
-        for steps, options in [
-            (7, {}),
-            (10, {"callback_on_step_end": callback}),
-            (10, {"use_dynamic_cfg": True}),
-        ]:
+        for mode in (True, "adaptive"):
+            callback.reset_mock()
+            for steps, options in [
+                (7, {}),
+                (10, {"callback_on_step_end": callback}),
+                (10, {"use_dynamic_cfg": True}),
+            ]:
+                pipe = tiny_pipeline()
+                render(pipe, steps, denoising_cache=mode, **options)
+                self.assertEqual(pipe.transformer.call_count, steps)
+            self.assertEqual(callback.call_count, 10)
             pipe = tiny_pipeline()
-            render(pipe, steps, denoising_cache=True, **options)
-            self.assertEqual(pipe.transformer.call_count, steps)
-        self.assertEqual(callback.call_count, 10)
-        pipe = tiny_pipeline()
-        pipe.scheduler.register_to_config(prediction_type="sample")
-        render(pipe, denoising_cache=True)
-        self.assertEqual(pipe.controlnet.call_count, 10)
-        pipe = tiny_pipeline(CogVideoXDDIMScheduler)
-        render(pipe, denoising_cache=True)
-        self.assertEqual(pipe.transformer.call_count, 10)
+            pipe.scheduler.register_to_config(prediction_type="sample")
+            render(pipe, denoising_cache=mode)
+            self.assertEqual(pipe.controlnet.call_count, 10)
+            pipe = tiny_pipeline(CogVideoXDDIMScheduler)
+            render(pipe, denoising_cache=mode)
+            self.assertEqual(pipe.transformer.call_count, 10)

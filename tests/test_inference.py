@@ -184,10 +184,14 @@ class InferenceTests(unittest.TestCase):
                     (True, True, False, "clip_cached_cfg_cutoff.mp4"),
                     (False, False, True, "clip_int8.mp4"),
                     (True, True, True, "clip_cached_cfg_cutoff_int8.mp4"),
+                    ("adaptive", False, False, "clip_adaptive.mp4"),
+                    ("adaptive", True, True, "clip_adaptive_cfg_cutoff_int8.mp4"),
                 ]:
                     pipe.reset_mock()
                     export.reset_mock()
-                    os.environ["MAGICMOTION_DENOISING_CACHE"] = "1" if cache else "0"
+                    os.environ["MAGICMOTION_DENOISING_CACHE"] = (
+                        cache if isinstance(cache, str) else str(int(cache))
+                    )
                     os.environ["MAGICMOTION_CFG_CUTOFF"] = "1" if cutoff else "0"
                     os.environ["MAGICMOTION_DEVICE"] = "mps"
                     os.environ["MAGICMOTION_MPS_INT8"] = "1" if int8 else "0"

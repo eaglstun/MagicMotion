@@ -172,13 +172,25 @@ Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Ma
 
 The faster run used streaming, full Metal attention, Metal feed-forward layers, INT8 weights and Metal VAE decoding. The denoising cache reused predictions on 15 steps and classifier-free guidance ended after step 16. This measurement predates Metal feed-forward support for the single prompt that remains after guidance ends.
 
-**Denoising cache for previews.** Choose at least 8 steps and tick **Reuse stable denoising predictions** in the editor, or run `MAGICMOTION_DENOISING_CACHE=1 bash run_mask_mps.sh 10`. The editor, mask launcher and CSV runner add `_cached` to preview filenames. Paths you set explicitly for saved latents stay unchanged. Leave caching off for final renders because it can change motion and detail.
+**Denoising cache for previews.** With at least 8 steps, the scheduler can sometimes reuse its estimate of the clean video and skip both neural networks. Choose a mode under **Denoising cache** in the editor or set `MAGICMOTION_DENOISING_CACHE` before launching. Leave it off for final renders because reuse can change motion and detail.
+
+| Mode | Environment value | What happens | Filename suffix |
+| --- | --- | --- | --- |
+| Off (default) | `0` | Run both networks at every step. | None |
+| Standard | `1` | Reuse a stable prediction once. | `_cached` |
+| Adaptive | `adaptive` | Reuse a stable prediction for one or two steps, then run both networks again. | `_adaptive` |
+
+Try `MAGICMOTION_DENOISING_CACHE=adaptive bash run_mask_mps.sh 20`. The editor, mask launcher and CSV runner use separate filenames for each mode. Paths you set explicitly for saved latents stay unchanged.
 
 In one ten-step stage 2 test on a 64 GB M4 Max, caching skipped both networks on steps 6 and 8. Time from model loading through latent export fell from 22 min 50 s to 17 min 54 s, excluding video decoding. Both clips used the same unicorn image, path, prompt and seed. The float moved to the right in both clips, with visible differences in the water reflections.
 
-The cache lasts for one render. The scheduler can reuse its clean video estimate for one step when the relative L2 change is below 20% for every video in the batch. It always runs both networks on the first three steps, the first and last fifth of the run, and the step after each reuse. Every scheduler update still runs. Caching requires CogVideoX DPM with velocity prediction, fixed guidance and no step callbacks.
+Both modes require a relative L2 change below 20% for every video in the batch. Adaptive divides the change between two fresh predictions by the number of steps between them. If that estimate is below 10% per step for every video, it can reuse the latest prediction twice. While the guidance cutoff option is still checking whether to stop guidance, Adaptive follows the Standard schedule.
 
-**Reduce guidance for faster previews.** Try 20 steps and tick **Reduce guidance for faster previews** in the editor. This works with or without **Reuse stable denoising predictions**. To try both options with the mask launcher, run
+On the same 50-step unicorn clip, Adaptive finished in **51 min 46 s** including MP4 export. It reused 19 predictions, so each network ran 31 times. Standard reused 15 and ran each network 35 times. Both runs ended guidance after step 16. The float followed a similar path, with small differences in the water. The Adaptive run also used the newer single-prompt Metal feed-forward path, so the 12 min 56 s difference includes other performance changes.
+
+The cache lasts for one render. Both networks always run on the first three steps and the first and last fifth of the run. Every scheduler update still runs. Caching requires CogVideoX DPM with velocity prediction, fixed guidance and no step callbacks.
+
+**Reduce guidance for faster previews.** Try 20 steps and tick **Reduce guidance for faster previews** in the editor. This works with any cache mode. To try it with the Standard cache and the mask launcher, run
 
 ```bash
 MAGICMOTION_CFG_CUTOFF=1 MAGICMOTION_DENOISING_CACHE=1 bash run_mask_mps.sh 20
@@ -237,7 +249,7 @@ To compare both paths on an existing clip, run `.venv/bin/python tests/benchmark
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
 | `MAGICMOTION_STEPS`               | CLI step count and editor slider default (normally `50`).          |
-| `MAGICMOTION_DENOISING_CACHE`     | Set to `1` for approximate denoising previews with 8 or more steps. Off by default. |
+| `MAGICMOTION_DENOISING_CACHE`     | Set to `1` for Standard or `adaptive` for up to two consecutive reuses. Requires 8 or more steps. Off by default. |
 | `MAGICMOTION_CFG_CUTOFF`          | Set to `1` to allow early guidance cutoff for previews with 9 or more steps. Off by default. |
 | `MAGICMOTION_STREAM_CONTROL`      | Use `1` to force MPS streaming or `0` for the original offload order. Explicit offload flags take priority. |
 | `MAGICMOTION_MPS_ATTENTION`       | Use `1` for full attention (default), `windowed` for an approximate preview or `0` for standard Diffusers attention. |

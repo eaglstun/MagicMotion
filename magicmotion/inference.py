@@ -25,6 +25,7 @@ from diffusers.schedulers import CogVideoXDPMScheduler
 from diffusers.utils import export_to_video, load_image, load_video
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
 from models.trajectory_controlnet import TrajectoryControlnet
+from pipelines.denoising_cache import cache_from_env, cache_suffix
 from pipelines.pipeline_magicmotion import MagicMotionPipeline
 from transformers import T5EncoderModel, T5Tokenizer
 
@@ -133,11 +134,9 @@ def main(args):
     fps = 8
 
     num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", "50"))
-    denoising_cache = os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1"
+    denoising_cache = cache_from_env()
     cfg_cutoff = os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1"
-    suffix = ("_cached" if denoising_cache else "") + (
-        "_cfg_cutoff" if cfg_cutoff else ""
-    )
+    suffix = cache_suffix(denoising_cache) + ("_cfg_cutoff" if cfg_cutoff else "")
     if os.environ.get("MAGICMOTION_MPS_INT8") == "1" and get_device().type == "mps":
         suffix += "_int8"
     for row in validation_args.itertuples(index=False):
