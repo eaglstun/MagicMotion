@@ -178,15 +178,19 @@ class InferenceTests(unittest.TestCase):
                 pipe = load.return_value
                 inference.main(args)
                 pipe.assert_not_called()
-                for cache, cutoff, filename in [
-                    (True, False, "clip_cached.mp4"),
-                    (False, True, "clip_cfg_cutoff.mp4"),
-                    (True, True, "clip_cached_cfg_cutoff.mp4"),
+                for cache, cutoff, int8, filename in [
+                    (True, False, False, "clip_cached.mp4"),
+                    (False, True, False, "clip_cfg_cutoff.mp4"),
+                    (True, True, False, "clip_cached_cfg_cutoff.mp4"),
+                    (False, False, True, "clip_int8.mp4"),
+                    (True, True, True, "clip_cached_cfg_cutoff_int8.mp4"),
                 ]:
                     pipe.reset_mock()
                     export.reset_mock()
                     os.environ["MAGICMOTION_DENOISING_CACHE"] = "1" if cache else "0"
                     os.environ["MAGICMOTION_CFG_CUTOFF"] = "1" if cutoff else "0"
+                    os.environ["MAGICMOTION_DEVICE"] = "mps"
+                    os.environ["MAGICMOTION_MPS_INT8"] = "1" if int8 else "0"
                     inference.main(args)
                     self.assertEqual(pipe.call_args.kwargs["denoising_cache"], cache)
                     self.assertEqual(pipe.call_args.kwargs["cfg_cutoff"], cutoff)

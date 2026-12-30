@@ -360,7 +360,7 @@ def fn_vis_traj(traj_list, num_frames=49):
 
 def model_run(
     prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *,
-    windowed=None, denoising_cache=None, cfg_cutoff=None,
+    windowed=None, denoising_cache=None, cfg_cutoff=None, int8_weights=None,
 ):
     global pipe, predictor
     if not os.path.isfile(traj_video_path):
@@ -371,10 +371,14 @@ def model_run(
         denoising_cache = os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1"
     if cfg_cutoff is None:
         cfg_cutoff = os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1"
+    if int8_weights is None:
+        int8_weights = os.environ.get("MAGICMOTION_MPS_INT8") == "1"
     if pipe is None:
         predictor = None
         reclaim_memory(get_device())
-        pipe = load_pipeline(model_args, windowed_attention=windowed)
+        pipe = load_pipeline(
+            model_args, windowed_attention=windowed, int8_weights=int8_weights
+        )
 
     if not os.path.exists(os.path.dirname(output_path)):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -418,6 +422,8 @@ def model_run(
         suffix += "_cached"
     if cfg_cutoff:
         suffix += "_cfg_cutoff"
+    if int8_weights and separate_decode:
+        suffix += "_int8"
     stem, extension = os.path.splitext(output_path)
     video_path = f"{stem}{suffix}{extension}"
     if separate_decode:
@@ -577,6 +583,12 @@ def main(args):
                         visible=not model_args.use_dynamic_cfg and model_args.guidance_scale > 1,
                         info="For 9 or more steps. May weaken prompt details after step 8.",
                     )
+                    int8_weights = gr.Checkbox(
+                        label="Use 8-bit weights to save memory",
+                        value=os.environ.get("MAGICMOTION_MPS_INT8") == "1",
+                        visible=get_device().type == "mps",
+                        info="Experimental. May change motion and detail. Adds time during loading.",
+                    )
                     start = gr.Button(value="Generate", visible=True)
                 with gr.Column():
                     gen_video = gr.Video(
@@ -635,16 +647,19 @@ def main(args):
             outputs=[vis_traj],
         )
 
-        def generate(prompt, seed, steps, windowed, denoising_cache, cfg_cutoff=False):
+        def generate(
+            prompt, seed, steps, windowed, denoising_cache, cfg_cutoff=False, int8_weights=False
+        ):
             return model_run(
                 prompt, seed, steps, windowed=windowed,
                 denoising_cache=denoising_cache, cfg_cutoff=cfg_cutoff,
+                int8_weights=int8_weights,
             )
 
         start.click(
             fn=generate,
             api_name="model_run",
-            inputs=[prompt, seed, steps, windowed, denoising_cache, cfg_cutoff],
+            inputs=[prompt, seed, steps, windowed, denoising_cache, cfg_cutoff, int8_weights],
             outputs=gen_video,
         )
         gr.Markdown(article)

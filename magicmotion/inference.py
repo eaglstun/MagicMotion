@@ -29,7 +29,7 @@ from pipelines.pipeline_magicmotion import MagicMotionPipeline
 from transformers import T5EncoderModel, T5Tokenizer
 
 
-def load_pipeline(args, *, windowed_attention=None):
+def load_pipeline(args, *, windowed_attention=None, int8_weights=None):
     """Build the inference pipeline shared by the command line and Gradio."""
     device = get_device()
     print(f"[ MagicMotion ] Using device: {device}")
@@ -79,6 +79,7 @@ def load_pipeline(args, *, windowed_attention=None):
         mmap=True,
     )
     controlnet.load_state_dict(ckpt["state_dict"], assign=True)
+    del ckpt
     print(f"[ MagicMotion ] Loaded {args.pretrained_controlnet_path}")
 
     scheduler = CogVideoXDPMScheduler.from_pretrained(
@@ -99,6 +100,15 @@ def load_pipeline(args, *, windowed_attention=None):
 
         enable_mps_attention(pipe, windowed=windowed_attention)
         enable_mps_feed_forward(pipe)
+        if int8_weights is None:
+            int8_weights = os.environ.get("MAGICMOTION_MPS_INT8") == "1"
+        if int8_weights:
+            from models.mps_int8 import quantize_denoisers
+
+            count = quantize_denoisers(pipe)
+            if not count:
+                raise ValueError("No compatible BF16 projections for MPS INT8")
+            print(f"[ MagicMotion ] Packed {count} projections with INT8 weights")
     place_pipeline(pipe, device)
     return pipe
 
@@ -126,6 +136,8 @@ def main(args):
     suffix = ("_cached" if denoising_cache else "") + (
         "_cfg_cutoff" if cfg_cutoff else ""
     )
+    if os.environ.get("MAGICMOTION_MPS_INT8") == "1" and get_device().type == "mps":
+        suffix += "_int8"
     for row in validation_args.itertuples(index=False):
         output_path = row.output_path
         if not latents_only:

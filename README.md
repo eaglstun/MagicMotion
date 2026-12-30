@@ -188,6 +188,16 @@ In a pair of 20-step stage 2 renders on a 64 GB M4 Max, the unicorn clip took 38
 
 In a paired 10-step stage 2 test on a 64 GB M4 Max, the highest sampled MPS driver allocation fell from 44.5 GB to 32.5 GB. Loading the models, generating the clip and saving the latents took 23 min 56 s with the original settings and 23 min 6 s with streaming. The saved tensors matched exactly. These times exclude video decoding and cover one run per setting with the same input, path, prompt and seed.
 
+**8-bit weights for lower memory use.** On Apple Silicon, tick **Use 8-bit weights to save memory** in the editor or run `MAGICMOTION_MPS_INT8=1 bash run_mask_mps.sh 10`. This experimental option adds `_int8` to generated filenames. It can change the result and adds work during loading. Keep the default BF16 weights when you have enough memory.
+
+MagicMotion packs the attention and feed-forward weights in both denoisers in memory, using one scale per 64 weights. Each projection unpacks its own weights for BF16 computation. The checkpoints on disk, text encoder, VAE and the existing offload settings stay unchanged.
+
+In a 20-step stage 2 comparison on a 64 GB M4 Max, the highest sampled MPS driver allocation through latent export fell from 30.5 GB to 20.9 GB. Both runs used the same unicorn clip, seed, denoising cache and guidance cutoff. This measurement excludes the separate VAE decode and does not represent total system memory.
+
+Including decoding, the first INT8 render took 37 min 7 s and the editor repeat took 25 min 33 s. The two INT8 videos matched byte for byte. Both BF16 runs took about 29 minutes. The timings varied too much to claim a speedup. The float followed a similar path in both formats, with small changes in the water.
+
+Run `.venv/bin/python tests/benchmark_mps_int8.py` with the stage 2 checkpoint installed to compare storage, output error and speed on a full-size ControlNet block. With synthetic inputs, block storage fell from 264.4 MB to 158.2 MB. Median time across eight alternating calls per format was 1,458 ms for BF16 and 1,470 ms for INT8 on the M4 Max.
+
 **Full attention is the default.** On Apple Silicon, a Metal kernel applies rotary position embeddings to queries and keys in one pass. On the M4 Max, a second kernel packs keys and values for the GPU and computes full attention over all 17,776 tokens in small tiles. The first time it runs, it checks its output against PyTorch. Other GPUs, unsupported shapes and failed checks use PyTorch’s attention calculation. If the rotary kernel is unavailable, the editor and CLI keep the standard Diffusers processor.
 
 **For a faster motion check**, tick **Faster preview with windowed attention** in the Mac editor or run `MAGICMOTION_MPS_ATTENTION=windowed bash run_mask_mps.sh 2`. This lets selected middle layers focus on nearby frames. Text and the first frame still see the whole clip. The editor and mask launcher save these previews separately with `_windowed` in the filenames. Motion and detail can change, so turn it off for final renders.
@@ -213,6 +223,7 @@ In two pairs of two-step stage 2 renders, the highest sampled MPS driver allocat
 | `MAGICMOTION_STREAM_CONTROL`      | Use `1` to force MPS streaming or `0` for the original offload order. Explicit offload flags take priority. |
 | `MAGICMOTION_MPS_ATTENTION`       | Use `1` for full attention (default), `windowed` for an approximate preview or `0` for standard Diffusers attention. |
 | `MAGICMOTION_MPS_FF`              | Set to `0` to disable Metal feed-forward acceleration independently of attention. |
+| `MAGICMOTION_MPS_INT8`            | Set to `1` for lower-memory 8-bit weights on MPS. Off by default. |
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |
