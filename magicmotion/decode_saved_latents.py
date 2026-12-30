@@ -38,6 +38,10 @@ def decode_latents_file(latents_path, output_path, fps=8, device=None):
     ).to(device)
     vae.enable_slicing()
     vae.enable_tiling()
+    if device.type == "mps":
+        from models.mps_vae import enable_mps_vae
+
+        enable_mps_vae(vae)
 
     scaling_factor = getattr(vae.config, "scaling_factor", None) or 1.15258426
     vae_scale_factor_spatial = 2 ** (len(vae.config.block_out_channels) - 1)
