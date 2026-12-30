@@ -24,6 +24,8 @@ if [[ "${MAGICMOTION_MPS_ATTENTION:-}" == "windowed" ]]; then
 fi
 if [[ "${MAGICMOTION_DENOISING_CACHE:-}" == "1" ]]; then
   NAME="${NAME}_cached"
+elif [[ "${MAGICMOTION_DENOISING_CACHE:-}" == "adaptive" ]]; then
+  NAME="${NAME}_adaptive"
 fi
 if [[ "${MAGICMOTION_CFG_CUTOFF:-}" == "1" ]]; then
   NAME="${NAME}_cfg_cutoff"

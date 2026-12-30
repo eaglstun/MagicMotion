@@ -17,7 +17,7 @@ import gc
 import inspect
 import math
 import os
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 import PIL
 import numpy as np
@@ -36,7 +36,7 @@ from diffusers.video_processor import VideoProcessor
 from diffusers.pipelines.cogvideo.pipeline_output import CogVideoXPipelineOutput
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
 from models.trajectory_controlnet import TrajectoryControlnet
-from .denoising_cache import cached_velocity, can_end_guidance, can_reuse
+from .denoising_cache import cached_velocity, can_end_guidance, reuse_steps
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -740,7 +740,7 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             Union[float, list, np.ndarray, torch.FloatTensor]
         ] = 1.0,
         offload_after_inference: bool = True,
-        denoising_cache: bool = False,
+        denoising_cache: Union[bool, Literal["adaptive"]] = False,
         cfg_cutoff: bool = False,
     ) -> Union[CogVideoXPipelineOutput, Tuple]:
         """
@@ -797,8 +797,9 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             output_type (`str`, *optional*, defaults to `"pil"`):
                 The output format of the generate image. Choose between
                 [PIL](https://pillow.readthedocs.io/en/stable/): `PIL.Image.Image` or `np.array`.
-            denoising_cache (`bool`, defaults to `False`):
-                Allow approximate reuse of a stable clean prediction for one interior step.
+            denoising_cache (`bool` or `"adaptive"`, defaults to `False`):
+                True allows one reuse of a stable clean prediction. "adaptive" allows
+                up to two consecutive reuses when the estimated per-step drift is small.
                 Requires at least eight CogVideoX DPM velocity steps with fixed guidance
                 and no step callback. The cache is local to this call.
             cfg_cutoff (`bool`, defaults to `False`):
@@ -837,6 +838,8 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             `tuple`. When returning a tuple, the first element is a list with the generated images.
         """
 
+        if denoising_cache not in (True, False, "adaptive"):
+            raise ValueError("denoising_cache must be False, True or 'adaptive'")
         if isinstance(callback_on_step_end, (PipelineCallback, MultiPipelineCallbacks)):
             callback_on_step_end_tensor_inputs = callback_on_step_end.tensor_inputs
 
@@ -984,9 +987,12 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             and not use_dynamic_cfg
             and callback_on_step_end is None
         )
-        cache_enabled = preview_supported and denoising_cache
+        cache_enabled = preview_supported and bool(denoising_cache)
         cutoff_enabled = preview_supported and cfg_cutoff
-        reuse = False
+        adaptive = cache_enabled and denoising_cache == "adaptive"
+        reuses_left = 0
+        last_fresh = None
+        last_fresh_index = -1
         cache_hits = 0
 
         with self.progress_bar(total=num_inference_steps) as progress_bar:
@@ -996,12 +1002,17 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                 if self.interrupt:
                     continue
 
-                if reuse:
+                if reuses_left:
                     noise_pred = cached_velocity(
-                        latents, old_pred_original_sample, self.scheduler.alphas_cumprod[t]
+                        latents, last_fresh, self.scheduler.alphas_cumprod[t]
                     )
                     cache_hits += 1
                 else:
+                    # Preserve the one-step cache schedule while checking CFG,
+                    # including the last guided evaluation before cutoff.
+                    allow_pair = adaptive and not (
+                        cutoff_enabled and do_classifier_free_guidance
+                    )
                     latent_model_input = (
                         torch.cat([latents] * 2) if do_classifier_free_guidance else latents
                     )
@@ -1116,11 +1127,18 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                         **extra_step_kwargs,
                         return_dict=False,
                     )
-                    # The solver already stores the clean prediction. Reuse
-                    # that tensor once, then always run both networks again.
-                    reuse = cache_enabled and not reuse and can_reuse(
-                        previous_clean, old_pred_original_sample, i + 1, len(timesteps)
-                    )
+                    if reuses_left:
+                        reuses_left -= 1
+                    elif cache_enabled:
+                        # The solver also updates its history on a hit. Keep an
+                        # independent reference to the last true evaluation.
+                        reuses_left = reuse_steps(
+                            last_fresh if allow_pair else previous_clean,
+                            old_pred_original_sample, i + 1, len(timesteps),
+                            adaptive=allow_pair, elapsed=i - last_fresh_index,
+                        )
+                        last_fresh = old_pred_original_sample
+                        last_fresh_index = i
                     del previous_clean
                 latents = latents.to(prompt_embeds.dtype)
 

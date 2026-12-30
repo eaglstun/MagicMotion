@@ -17,6 +17,7 @@ from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 from device_utils import get_device, reclaim_memory
 from inference import load_pipeline
+from pipelines.denoising_cache import cache_from_env, cache_suffix
 from args import get_args
 from diffusers.utils import export_to_video, load_image, load_video
 
@@ -368,7 +369,7 @@ def model_run(
     if windowed is None:
         windowed = os.environ.get("MAGICMOTION_MPS_ATTENTION") == "windowed"
     if denoising_cache is None:
-        denoising_cache = os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1"
+        denoising_cache = cache_from_env()
     if cfg_cutoff is None:
         cfg_cutoff = os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1"
     if int8_weights is None:
@@ -418,8 +419,7 @@ def model_run(
             reclaim_memory(device)
 
     suffix = "_windowed" if windowed and separate_decode else ""
-    if denoising_cache:
-        suffix += "_cached"
+    suffix += cache_suffix(denoising_cache)
     if cfg_cutoff:
         suffix += "_cfg_cutoff"
     if int8_weights and separate_decode:
@@ -571,11 +571,19 @@ def main(args):
                         ),
                         info="Approximate motion and detail. Leave off for final renders.",
                     )
-                    denoising_cache = gr.Checkbox(
-                        label="Reuse stable denoising predictions",
-                        value=os.environ.get("MAGICMOTION_DENOISING_CACHE") == "1",
+                    cache_modes = {"Off": False, "Standard": True, "Adaptive": "adaptive"}
+                    default_cache = cache_from_env()
+                    denoising_cache = gr.Radio(
+                        label="Denoising cache",
+                        choices=list(cache_modes),
+                        value=next(
+                            name for name, mode in cache_modes.items() if mode == default_cache
+                        ),
                         visible=not model_args.use_dynamic_cfg,
-                        info="Optional preview for 8 or more steps. Motion and details may change.",
+                        info=(
+                            "For previews of 8+ steps. Standard reuses a stable prediction once, "
+                            "Adaptive up to twice. Motion and details may change."
+                        ),
                     )
                     cfg_cutoff = gr.Checkbox(
                         label="Reduce guidance for faster previews",
@@ -652,7 +660,9 @@ def main(args):
         ):
             return model_run(
                 prompt, seed, steps, windowed=windowed,
-                denoising_cache=denoising_cache, cfg_cutoff=cfg_cutoff,
+                # Older API clients send the original checkbox boolean.
+                denoising_cache=cache_modes.get(denoising_cache, denoising_cache),
+                cfg_cutoff=cfg_cutoff,
                 int8_weights=int8_weights,
             )
 

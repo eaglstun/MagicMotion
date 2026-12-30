@@ -1,8 +1,20 @@
 """Preview decisions based on CogVideoX DPM's predicted clean video."""
 
 import math
+import os
 
 import torch
+
+
+def cache_from_env():
+    value = os.environ.get("MAGICMOTION_DENOISING_CACHE")
+    return "adaptive" if value == "adaptive" else value == "1"
+
+
+def cache_suffix(mode):
+    if mode == "adaptive":
+        return "_adaptive"
+    return "_cached" if mode else ""
 
 
 def can_end_guidance(latents, guided, positive, alpha):
@@ -16,11 +28,11 @@ def can_end_guidance(latents, guided, positive, alpha):
     return bool((torch.isfinite(norm) & (delta < 0.12 * norm)).all())
 
 
-def can_reuse(previous, current, next_index, steps):
-    """Check stability per video, keeping the start and end of the run fresh."""
+def reuse_steps(previous, current, next_index, steps, *, adaptive=False, elapsed=1):
+    """Budget zero, one or two reuses using only fresh model predictions."""
     margin = math.ceil(steps / 5)
     if previous is None or next_index < max(3, margin) or next_index >= steps - margin:
-        return False
+        return 0
 
     # Measure the change in the scheduler's clean prediction, not the noisy
     # sample. A changing batch member must force a refresh for the whole batch.
@@ -29,8 +41,21 @@ def can_reuse(previous, current, next_index, steps):
     relative = torch.linalg.vector_norm(change, dim=1) / torch.linalg.vector_norm(
         current, dim=1
     )
-    # Zero-norm and non-finite predictions fail the comparison too.
-    return bool((relative < 0.20).all())
+    # Keep the same total drift limit even if several steps have elapsed.
+    # Zero-norm and non-finite predictions must force a fresh evaluation.
+    worst = relative.amax().item()
+    if not math.isfinite(worst) or worst >= 0.20:
+        return 0
+    # Project the observed per-step change over two more scheduler updates.
+    # Never extend a run of hits by comparing a cached prediction to itself.
+    if adaptive and next_index + 1 < steps - margin and worst / elapsed < 0.10:
+        return 2
+    return 1
+
+
+def can_reuse(previous, current, next_index, steps):
+    """Return the original single-step cache decision."""
+    return bool(reuse_steps(previous, current, next_index, steps))
 
 
 def cached_velocity(latents, clean, alpha):
