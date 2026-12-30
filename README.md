@@ -214,6 +214,12 @@ On a 64 GB M4 Max, median feed-forward layer time fell from 484 ms to 456 ms acr
 
 In two pairs of two-step stage 2 renders, the highest sampled MPS driver allocation fell from 31.4 GB to 30.0 GB both times. All four latent tensors matched byte for byte. Time savings varied with run order. Metal saved 42 seconds in the first pair and less than a second when we reversed the order. These timings include model loading through latent export and exclude video decoding.
 
+**Decoding on the M4 Max.** The editor, CLI and saved-latent decoder automatically use Metal after a startup check against PyTorch. The decoder computes normalization scales and biases on the smaller latent grid, then applies them as it enlarges the frames. It releases unused GPU buffers between spatial tiles. Other GPUs and failed checks keep the standard Diffusers path.
+
+On a 64 GB M4 Max, two pairs of decodes of the same 20-step unicorn latents produced byte-identical raw frames. Median decode time fell from 47.4 s to 40.2 s, with individual runs ranging from 40.9 to 53.9 s for Diffusers and 38.9 to 41.5 s for Metal. A third pair using latents from the INT8 render took 44.2 s and 43.2 s respectively, again with identical frames. These timings exclude denoising, model loading and MP4 export. In all three pairs, the highest sampled MPS driver allocation fell from 18.6 GB to 11.0 GB.
+
+To compare both paths on an existing clip, run `.venv/bin/python tests/benchmark_mps_vae.py <latents.pt>`. It reverses the order for the second pair and checks every frame before compression.
+
 | Variable                          | Effect                                                            |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
@@ -224,6 +230,7 @@ In two pairs of two-step stage 2 renders, the highest sampled MPS driver allocat
 | `MAGICMOTION_MPS_ATTENTION`       | Use `1` for full attention (default), `windowed` for an approximate preview or `0` for standard Diffusers attention. |
 | `MAGICMOTION_MPS_FF`              | Set to `0` to disable Metal feed-forward acceleration independently of attention. |
 | `MAGICMOTION_MPS_INT8`            | Set to `1` for lower-memory 8-bit weights on MPS. Off by default. |
+| `MAGICMOTION_MPS_VAE`             | Set to `0` to disable the M4 Max decoder optimization. |
 | `MAGICMOTION_NO_OFFLOAD=1`        | Keep everything resident — fastest, needs enough memory.          |
 | `MAGICMOTION_CPU_OFFLOAD=1`       | Force sequential CPU offload — tightest memory (thrashes on MPS). |
 | `MAGICMOTION_SAVE_LATENTS=<path>` | Persist latents just before the final VAE decode.                 |

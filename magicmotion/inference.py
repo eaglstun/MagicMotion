@@ -97,7 +97,9 @@ def load_pipeline(args, *, windowed_attention=None, int8_weights=None):
     if device.type == "mps":
         from models.mps_attention import enable_mps_attention
         from models.mps_feed_forward import enable_mps_feed_forward
+        from models.mps_vae import enable_mps_vae
 
+        enable_mps_vae(pipe.vae)
         enable_mps_attention(pipe, windowed=windowed_attention)
         enable_mps_feed_forward(pipe)
         if int8_weights is None:
