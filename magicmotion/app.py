@@ -1,25 +1,33 @@
+import json
 import os
-import pandas as pd
+import shutil
+import sys
+
 import cv2
 import gradio as gr
 import imageio
 import numpy as np
+import pandas as pd
 import torch
 from PIL import Image
-import shutil
-import sys
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(current_dir, ".."))
 # SAM's Hydra config and internal imports use top-level sam2 and sam2_configs.
 sys.path.insert(0, os.path.join(project_root, "trajectory_construction", "Grounded_SAM2"))
+from args import get_args
+from device_utils import get_device, reclaim_memory
+from diffusers.utils import export_to_video, load_image, load_video
+from inference import load_pipeline
+from render_presets import (
+    PRESETS,
+    RenderSettings,
+    preset_name,
+    render_settings,
+    supports_windows,
+)
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
-from device_utils import get_device, reclaim_memory
-from inference import load_pipeline
-from pipelines.denoising_cache import cache_from_env, cache_suffix
-from args import get_args
-from diffusers.utils import export_to_video, load_image, load_video
 
 PROVIDED_EXAMPLES = {
     "cartoon_wizard": [
@@ -359,6 +367,91 @@ def fn_vis_traj(traj_list, num_frames=49):
     return traj_video_path
 
 
+CACHE_MODES = {"Off": False, "Standard": True, "Adaptive": "adaptive"}
+
+
+def editor_settings(name):
+    return render_settings(
+        name, get_device(), dynamic_cfg=model_args.use_dynamic_cfg,
+        guidance_scale=model_args.guidance_scale,
+    )
+
+
+def matching_preset(settings):
+    return next((name for name in PRESETS if editor_settings(name) == settings), None)
+
+
+def render_controls():
+    """Presets populate the existing controls, keeping the model_run API intact."""
+    defaults = editor_settings(preset_name(model_args))
+    selected = matching_preset(defaults)
+    device = get_device()
+
+    def cache_label(settings):
+        return next(name for name, mode in CACHE_MODES.items() if mode == settings.cache)
+
+    preset = gr.Radio(
+        label="Render preset",
+        choices=[name.title() for name in PRESETS] + ["Custom"],
+        value=(selected or "custom").title(),
+        info="Preview checks motion in 10 steps. Balanced uses 20. Quality runs all 50 "
+             "with full attention and guidance. Faster modes may change motion and detail.",
+        interactive=True,
+    )
+    steps = gr.Slider(
+        minimum=1, maximum=max(50, defaults.steps), step=1,
+        value=defaults.steps, label="Denoising steps", interactive=True,
+    )
+    with gr.Accordion("Render settings", open=selected is None) as details:
+        windowed = gr.Checkbox(
+            label="Faster preview with windowed attention",
+            value=defaults.windowed, visible=supports_windows(device), interactive=True,
+            info="Limits which frames some layers can see. Leave off for final renders.",
+        )
+        cache = gr.Radio(
+            label="Denoising cache", choices=list(CACHE_MODES),
+            value=cache_label(defaults), visible=not model_args.use_dynamic_cfg,
+            interactive=True,
+            info="For 8+ steps. Standard reuses a stable prediction once, Adaptive up to twice.",
+        )
+        cutoff = gr.Checkbox(
+            label="Reduce guidance for faster previews",
+            value=defaults.cfg_cutoff, interactive=True,
+            visible=not model_args.use_dynamic_cfg and model_args.guidance_scale > 1,
+            info="For 9+ steps. May weaken prompt details after step 8.",
+        )
+        int8 = gr.Checkbox(
+            label="Use 8-bit weights to save memory",
+            value=defaults.int8, visible=device.type == "mps", interactive=True,
+            info="Experimental. May change motion and detail. Adds time during loading.",
+        )
+    controls = [steps, windowed, cache, cutoff, int8]
+
+    # Apply all five values locally. Server callbacks could arrive out of order
+    # when changing presets or pressing Generate immediately after a selection.
+    profiles = {}
+    for name in PRESETS:
+        s = editor_settings(name)
+        profiles[name.title()] = [s.steps, s.windowed, cache_label(s), s.cfg_cutoff, s.int8]
+    updates = {label: [*values, gr.skip()] for label, values in profiles.items()}
+    updates["Custom"] = [gr.skip() for _ in controls] + [gr.update(open=True)]
+    preset.input(
+        fn=None, inputs=preset, outputs=[*controls, details], api_name=False,
+        js=f"(label) => ({json.dumps(updates)})[label]",
+    )
+    gr.on(
+        triggers=[control.input for control in controls],
+        fn=None, inputs=controls, outputs=preset, api_name=False,
+        js=f"""(...values) => {{
+            const profiles = {json.dumps(profiles)};
+            return Object.keys(profiles).find(name =>
+                profiles[name].every((v, i) => v === values[i])
+            ) || "Custom";
+        }}""",
+    )
+    return controls
+
+
 def model_run(
     prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *,
     windowed=None, denoising_cache=None, cfg_cutoff=None, int8_weights=None,
@@ -366,19 +459,19 @@ def model_run(
     global pipe, predictor
     if not os.path.isfile(traj_video_path):
         raise gr.Error('Visualize a trajectory or load an example first.')
-    if windowed is None:
-        windowed = os.environ.get("MAGICMOTION_MPS_ATTENTION") == "windowed"
-    if denoising_cache is None:
-        denoising_cache = cache_from_env()
-    if cfg_cutoff is None:
-        cfg_cutoff = os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1"
-    if int8_weights is None:
-        int8_weights = os.environ.get("MAGICMOTION_MPS_INT8") == "1"
+    defaults = editor_settings(preset_name(model_args))
+    settings = RenderSettings(
+        steps=defaults.steps if steps is None else int(steps),
+        windowed=defaults.windowed if windowed is None else windowed,
+        cache=defaults.cache if denoising_cache is None else denoising_cache,
+        cfg_cutoff=defaults.cfg_cutoff if cfg_cutoff is None else cfg_cutoff,
+        int8=defaults.int8 if int8_weights is None else int8_weights,
+    )
     if pipe is None:
         predictor = None
         reclaim_memory(get_device())
         pipe = load_pipeline(
-            model_args, windowed_attention=windowed, int8_weights=int8_weights
+            model_args, windowed_attention=settings.windowed, int8_weights=settings.int8
         )
 
     if not os.path.exists(os.path.dirname(output_path)):
@@ -394,10 +487,6 @@ def model_run(
         "trajectory_maps": load_video(traj_video_path),
         "controlnet_weights": float(weight),
     }
-    num_inference_steps = int(
-        steps if steps is not None else os.environ.get("MAGICMOTION_STEPS", 50)
-    )
-
     print("Generating:", prompt)
     device = get_device()
     separate_decode = device.type == "mps"
@@ -405,9 +494,9 @@ def model_run(
         result = pipe(
             **pipeline_args,
             num_frames=num_frames,
-            num_inference_steps=num_inference_steps,
-            denoising_cache=denoising_cache,
-            cfg_cutoff=cfg_cutoff,
+            num_inference_steps=settings.steps,
+            denoising_cache=settings.cache,
+            cfg_cutoff=settings.cfg_cutoff,
             generator=torch.Generator().manual_seed(seed),
             output_type="latent" if separate_decode else "np",
             offload_after_inference=not (separate_decode and pipe.stream_controlnet),
@@ -418,18 +507,13 @@ def model_run(
             pipe = None
             reclaim_memory(device)
 
-    suffix = "_windowed" if windowed and separate_decode else ""
-    suffix += cache_suffix(denoising_cache)
-    if cfg_cutoff:
-        suffix += "_cfg_cutoff"
-    if int8_weights and separate_decode:
-        suffix += "_int8"
+    suffix = settings.suffix(matching_preset(settings))
     stem, extension = os.path.splitext(output_path)
     video_path = f"{stem}{suffix}{extension}"
     if separate_decode:
         from decode_saved_latents import decode_with_cpu_fallback
 
-        latents_path = f"samples/app/latents_{num_inference_steps}steps{suffix}.pt"
+        latents_path = f"samples/app/latents_{settings.steps}steps{suffix}.pt"
         torch.save(result.frames.cpu(), latents_path)
         decode_with_cpu_fallback(latents_path, video_path, fps=fps, device=device)
     else:
@@ -554,49 +638,7 @@ def main(args):
                         label="Seed",
                         visible=True,
                     )
-                    default_steps = int(os.environ.get("MAGICMOTION_STEPS", 50))
-                    steps = gr.Slider(
-                        minimum=1, maximum=max(50, default_steps), step=1,
-                        value=default_steps, label="Denoising steps",
-                        info="Try 2 to check motion, 10 for a preview, or 50 for a full render.",
-                    )
-                    attention_mode = os.environ.get("MAGICMOTION_MPS_ATTENTION")
-                    windowed = gr.Checkbox(
-                        label="Faster preview with windowed attention",
-                        value=attention_mode == "windowed",
-                        visible=(
-                            get_device().type == "mps"
-                            and attention_mode != "0"
-                            and hasattr(torch.mps, "compile_shader")
-                        ),
-                        info="Approximate motion and detail. Leave off for final renders.",
-                    )
-                    cache_modes = {"Off": False, "Standard": True, "Adaptive": "adaptive"}
-                    default_cache = cache_from_env()
-                    denoising_cache = gr.Radio(
-                        label="Denoising cache",
-                        choices=list(cache_modes),
-                        value=next(
-                            name for name, mode in cache_modes.items() if mode == default_cache
-                        ),
-                        visible=not model_args.use_dynamic_cfg,
-                        info=(
-                            "For previews of 8+ steps. Standard reuses a stable prediction once, "
-                            "Adaptive up to twice. Motion and details may change."
-                        ),
-                    )
-                    cfg_cutoff = gr.Checkbox(
-                        label="Reduce guidance for faster previews",
-                        value=os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1",
-                        visible=not model_args.use_dynamic_cfg and model_args.guidance_scale > 1,
-                        info="For 9 or more steps. May weaken prompt details after step 8.",
-                    )
-                    int8_weights = gr.Checkbox(
-                        label="Use 8-bit weights to save memory",
-                        value=os.environ.get("MAGICMOTION_MPS_INT8") == "1",
-                        visible=get_device().type == "mps",
-                        info="Experimental. May change motion and detail. Adds time during loading.",
-                    )
+                    controls = render_controls()
                     start = gr.Button(value="Generate", visible=True)
                 with gr.Column():
                     gen_video = gr.Video(
@@ -661,7 +703,7 @@ def main(args):
             return model_run(
                 prompt, seed, steps, windowed=windowed,
                 # Older API clients send the original checkbox boolean.
-                denoising_cache=cache_modes.get(denoising_cache, denoising_cache),
+                denoising_cache=CACHE_MODES.get(denoising_cache, denoising_cache),
                 cfg_cutoff=cfg_cutoff,
                 int8_weights=int8_weights,
             )
@@ -669,7 +711,7 @@ def main(args):
         start.click(
             fn=generate,
             api_name="model_run",
-            inputs=[prompt, seed, steps, windowed, denoising_cache, cfg_cutoff, int8_weights],
+            inputs=[prompt, seed, *controls],
             outputs=gen_video,
         )
         gr.Markdown(article)

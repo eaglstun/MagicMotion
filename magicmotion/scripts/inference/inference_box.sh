@@ -12,4 +12,4 @@ $PY magicmotion/inference.py \
     --num_validation_videos 1 \
     --height 480 \
     --width 720 \
-    --use_perception_head
+    --use_perception_head "$@"

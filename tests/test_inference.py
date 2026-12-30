@@ -205,6 +205,55 @@ class InferenceTests(unittest.TestCase):
                     pipe.assert_called_once()
                     export.assert_called_once()
 
+    def test_presets_configure_loading_denoising_and_output_paths(self):
+        # Stale manual preview flags must not leak into a selected preset.
+        env = {
+            "MAGICMOTION_DEVICE": "mps",
+            "MAGICMOTION_PRESET": "Preview",
+            "MAGICMOTION_STEPS": "2",
+            "MAGICMOTION_MPS_ATTENTION": "windowed",
+            "MAGICMOTION_DENOISING_CACHE": "1",
+            "MAGICMOTION_CFG_CUTOFF": "1",
+            "MAGICMOTION_MPS_INT8": "1",
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, env, clear=True),
+            patch.object(torch.mps, "compile_shader", create=True),
+            patch.object(inference, "load_pipeline") as load,
+            patch.object(inference, "load_image"),
+            patch.object(inference, "load_video"),
+            patch.object(inference, "export_to_video") as export,
+        ):
+            root = Path(directory)
+            args = self.make_render_args(root)
+            for preset, steps, windowed, cache, cutoff, filename in [
+                (None, 10, True, "adaptive", True, "clip_preview.mp4"),
+                ("balanced", 20, False, "adaptive", True, "clip_balanced.mp4"),
+                ("quality", 50, False, False, False, "clip_quality.mp4"),
+            ]:
+                args.preset = preset
+                load.reset_mock()
+                export.reset_mock()
+                inference.main(args)
+                load.assert_called_once_with(
+                    args, windowed_attention=windowed, int8_weights=False
+                )
+                load.return_value.assert_called_once()
+                options = load.return_value.call_args.kwargs
+                self.assertEqual(options["num_inference_steps"], steps)
+                self.assertEqual(options["denoising_cache"], cache)
+                self.assertEqual(options["cfg_cutoff"], cutoff)
+                self.assertEqual(options["generator"].initial_seed(), 42)
+                self.assertEqual(export.call_args.args[1], str(root / filename))
+                (root / filename).touch()
+
+            load.reset_mock()
+            args.preset = "typo"
+            with self.assertRaisesRegex(ValueError, "Unknown render preset"):
+                inference.main(args)
+            load.assert_not_called()
+
     def test_latents_only_preserves_batch_and_rejects_multiple_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

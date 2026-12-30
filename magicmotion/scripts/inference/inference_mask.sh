@@ -9,4 +9,4 @@ $PY magicmotion/inference.py \
     --validation_args_csv  "magicmotion/validation_args/demo/demo_mask.csv" \
     --num_validation_videos 1 \
     --height 480 \
-    --width 720 \
+    --width 720 "$@"

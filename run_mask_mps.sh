@@ -5,8 +5,9 @@
 #   - resolves the project Python, denoises on MPS, then exits to free memory
 #   - decodes in a fresh MPS process with automatic CPU recovery
 #
-# Usage:  bash run_mask_mps.sh [STEPS] [CSV]
-#   STEPS  denoising steps (default 50; try 2 for a plumbing smoke test)
+# Usage:  bash run_mask_mps.sh [STEPS|PRESET] [CSV]
+#   STEPS   denoising steps (default 50; try 2 for a plumbing smoke test)
+#   PRESET  preview, balanced or quality
 #   CSV    validation args csv (default: one-row mammoth demo)
 #
 # Use one CSV row per invocation. Each run saves one latent tensor for decoding.
@@ -15,33 +16,53 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+case "${1:-}" in
+  -h|--help)
+    echo "Usage: bash run_mask_mps.sh [STEPS|preview|balanced|quality] [CSV]"
+    exit 0
+    ;;
+  --preset)
+    if [[ -z "${2:-}" || "$2" =~ ^[0-9]+$ ]]; then
+      echo "Expected preview, balanced or quality" >&2
+      exit 2
+    fi
+    shift
+    ;;
+esac
+
 source magicmotion/scripts/_resolve_python.sh
-STEPS="${1:-50}"
 CSV="${2:-magicmotion/validation_args/demo/demo_mask_mammoth.csv}"
-NAME="$(basename "$CSV" .csv)_${STEPS}steps"
-if [[ "${MAGICMOTION_MPS_ATTENTION:-}" == "windowed" ]]; then
-  NAME="${NAME}_windowed"
+if [[ -n "${1:-}" ]]; then
+  if [[ "$1" =~ ^[0-9]+$ ]]; then
+    unset MAGICMOTION_PRESET
+    export MAGICMOTION_STEPS="$1"
+  else
+    export MAGICMOTION_PRESET="$1"
+  fi
 fi
-if [[ "${MAGICMOTION_DENOISING_CACHE:-}" == "1" ]]; then
-  NAME="${NAME}_cached"
-elif [[ "${MAGICMOTION_DENOISING_CACHE:-}" == "adaptive" ]]; then
-  NAME="${NAME}_adaptive"
-fi
-if [[ "${MAGICMOTION_CFG_CUTOFF:-}" == "1" ]]; then
-  NAME="${NAME}_cfg_cutoff"
-fi
-if [[ "${MAGICMOTION_MPS_INT8:-}" == "1" ]]; then
-  NAME="${NAME}_int8"
-fi
+
+# Resolve the same options as inference before naming either output.
+SETTINGS=$("$PY" -c '
+import sys, torch
+sys.path.insert(0, "magicmotion")
+from render_presets import preset_name, render_settings
+if not torch.backends.mps.is_available():
+    sys.exit("MPS is unavailable")
+try:
+    name = preset_name(None)
+    settings = render_settings(name, torch.device("mps"))
+except ValueError as error:
+    sys.exit(str(error))
+print(settings.steps, settings.suffix(name))
+')
+read -r STEPS SUFFIX <<< "$SETTINGS"
+NAME="$(basename "$CSV" .csv)_${STEPS}steps${SUFFIX}"
 LATENTS="samples/latents_mask_${NAME}.pt"
 OUT="samples/demo/stage1/${NAME}_mps.mp4"
 
-"$PY" -c "import einops, torch; assert torch.backends.mps.is_available()" \
-  || { echo "!! env sanity check failed (einops / MPS)"; exit 1; }
-
 mkdir -p samples/demo/stage1
 echo ">> Denoising on MPS: STEPS=$STEPS  CSV=$CSV  (latents -> $LATENTS)"
-MAGICMOTION_DEVICE=mps MAGICMOTION_STEPS="$STEPS" MAGICMOTION_LATENTS_ONLY="$LATENTS" \
+MAGICMOTION_DEVICE=mps MAGICMOTION_LATENTS_ONLY="$LATENTS" \
   "$PY" magicmotion/inference.py \
     --pretrained_model_name_or_path THUDM/CogVideoX-5b-I2V \
     --pretrained_controlnet_path ckpts/stage1/mask.pt \
