@@ -106,6 +106,46 @@ class AttentionTests(unittest.TestCase):
         with self.assertWarnsRegex(UserWarning, "failed its output check"):
             self.assertIsNone(mps_attention._dense_library.__wrapped__())
 
+    def test_grouped_dispatch_reuses_storage_across_batches(self):
+        # Exercise a final short group as well as the batch boundary.
+        q, k, v = [torch.randn(2, 3, 8, 4) for _ in range(3)]
+        buffers = []
+
+        def dispatch(lib, query, key, value, packed_k, packed_v, out):
+            buffers.append((packed_k, packed_v))
+            n = len(query)
+            packed_k[:n].copy_(key)
+            packed_v[:n].copy_(value)
+            out.copy_(query + packed_k[:n] + packed_v[:n])
+
+        with patch.object(mps_attention, "_dispatch_dense", dispatch):
+            result = mps_attention._run_dense(None, q, k, v, heads_per_group=4)
+        torch.testing.assert_close(result, q + k + v, rtol=0, atol=0)
+        self.assertEqual(len(buffers), 2)
+        for first, second in zip(*buffers):
+            self.assertIs(first, second)
+            self.assertEqual(first.shape, (4, 8, 4))
+
+    @patch.object(
+        torch.backends.mps, "get_name", create=True, return_value="Apple M4 Max"
+    )
+    @patch.object(torch.mps, "compile_shader", create=True)
+    def test_bad_grouped_dispatch_keeps_original_metal(self, compile_shader, _):
+        reference = torch.ones(2)
+        with (
+            patch.object(torch, "randn") as sample,
+            patch.object(
+                mps_attention.F, "scaled_dot_product_attention", return_value=reference
+            ),
+            patch.object(mps_attention, "_run_dense") as run,
+        ):
+            sample.return_value.to.return_value = reference
+            for failure in (torch.zeros(2), RuntimeError("unsupported offset")):
+                run.side_effect = [reference, failure]
+                with self.assertWarnsRegex(UserWarning, "using all heads"):
+                    backend = mps_attention._dense_library.__wrapped__()
+                self.assertEqual(backend, (compile_shader.return_value, None))
+
     @unittest.skipUnless(
         torch.backends.mps.is_available()
         and getattr(torch.backends.mps, "get_name", lambda: "")() == "Apple M4 Max"
@@ -115,18 +155,19 @@ class AttentionTests(unittest.TestCase):
     @torch.no_grad()
     def test_dense_metal_matches_pytorch_and_preserves_rng(self):
         rng = torch.get_rng_state()
-        lib = mps_attention._dense_library()
-        self.assertIsNotNone(lib)
+        lib, limit = mps_attention._dense_library()
+        self.assertEqual(limit, 16)
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
         # Cover multiple heads, the partial final key tile, and sharp logits.
         q, k, v = [
-            torch.randn(1, 2, 17776, 64, device="mps", dtype=torch.bfloat16)
+            torch.randn(2, 2, 17776, 64, device="mps", dtype=torch.bfloat16)
             for _ in range(3)
         ]
         q[:, 1] *= 4
         expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-        actual = mps_attention._run_dense(lib, q, k, v)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for size in (None, 1, 3):
+            actual = mps_attention._run_dense(lib, q, k, v, heads_per_group=size)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_windows_match_explicit_mask(self):
         # Use a small grid so a full reference mask is affordable.

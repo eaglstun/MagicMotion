@@ -1,5 +1,6 @@
 """Time one full-size stage 2 attention layer. Run from the repository root."""
 
+import argparse
 import statistics
 import sys
 import time
@@ -15,8 +16,63 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "magicmotion"))
 from models import mps_attention
 
 
+def benchmark_dense(layer, states, rope, backend):
+    if backend is None or backend[1] is None:
+        raise SystemExit("This comparison needs verified grouped Metal attention.")
+    lib, limit = backend
+    stock = layer.processor
+    for batch in (1, 2):
+        inputs = (states[:batch, 226:], states[:batch, :226])
+        layer.set_processor(stock)
+        expected = layer(*inputs, image_rotary_emb=rope)
+        layer.set_processor(mps_attention.MPSCogVideoXAttnProcessor())
+        # Capture the actual post-rotary tensors for this layer. Check both
+        # video and text outputs before timing the dense operation alone.
+        with patch.object(
+            mps_attention, "_run_dense", wraps=mps_attention._run_dense
+        ) as dense:
+            actual = layer(*inputs, image_rotary_emb=rope)
+            dense.assert_called_once()
+            if dense.call_args.kwargs["heads_per_group"] != limit:
+                raise RuntimeError("Grouped dispatch did not run")
+            _, q, k, v = dense.call_args.args
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        del expected, actual, dense
+        reference = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+        def run(size):
+            return mps_attention._run_dense(lib, q, k, v, heads_per_group=size)
+
+        timings = {None: [], limit: []}
+        for size in timings:
+            torch.testing.assert_close(run(size), reference, rtol=0, atol=0)
+        del reference
+        print(f"Batch {batch}: dense, video and text outputs match exactly.")
+        for i in range(8):
+            for size in timings if i % 2 == 0 else reversed(timings):
+                torch.mps.synchronize()
+                start = time.perf_counter()
+                result = run(size)
+                torch.mps.synchronize()
+                timings[size].append((time.perf_counter() - start) * 1000)
+                del result
+        for size, times in timings.items():
+            heads = size or batch * k.size(1)
+            scratch = heads * (k[0, 0].nbytes + v[0, 0].nbytes)
+            print(
+                f"{heads} heads per group: {scratch / 1e6:.1f} MB packed K/V, "
+                f"median of 8 calls {statistics.median(times):.1f} ms"
+            )
+        del q, k, v
+
+
 @torch.no_grad()
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dense", action="store_true", help="Compare all-head and grouped Metal dispatch"
+    )
+    args = parser.parse_args()
     if not torch.backends.mps.is_available() or not hasattr(
         torch.mps, "compile_shader"
     ):
@@ -54,6 +110,9 @@ def main():
         temporal_size=13,
         device=torch.device("mps"),
     )
+
+    if args.dense:
+        return benchmark_dense(layer, states, rope, mps_attention._dense_library())
 
     stock = layer.processor
     previous = mps_attention.MPSCogVideoXAttnProcessor()

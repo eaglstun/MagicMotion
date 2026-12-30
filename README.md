@@ -216,6 +216,8 @@ Run `.venv/bin/python tests/benchmark_mps_int8.py` with the stage 2 checkpoint i
 
 **Full attention is the default.** On Apple Silicon, a Metal kernel applies rotary position embeddings to queries and keys in one pass. On the M4 Max, a second kernel packs keys and values for the GPU and computes full attention over all 17,776 tokens in small tiles. The first time it runs, it checks its output against PyTorch. Other GPUs, unsupported shapes and failed checks use PyTorch’s attention calculation. If the rotary kernel is unavailable, the editor and CLI keep the standard Diffusers processor.
 
+On the M4 Max, 16 attention heads at a time share a pair of reusable buffers. Every head still sees the whole clip. With guidance, the packed keys and values take **72.8 MB** instead of 436.9 MB. After guidance ends, they take **72.8 MB** instead of 218.4 MB. These sizes cover just the two temporary buffers. If the buffer reuse check fails, Metal processes all heads together as before.
+
 **For a faster motion check**, tick **Faster preview with windowed attention** in the Mac editor or run `MAGICMOTION_MPS_ATTENTION=windowed bash run_mask_mps.sh 2`. This lets selected middle layers focus on nearby frames. Text and the first frame still see the whole clip. The editor and mask launcher save these previews separately with `_windowed` in the filenames. Motion and detail can change, so turn it off for final renders.
 
 On a 64 GB M4 Max, the median time for one full-size attention layer was 1,230 ms with Diffusers, 1,143 ms with the rotary optimization alone and 1,043 ms with both kernels. A windowed layer took 659 ms. The preview uses a mix of full and windowed layers.
@@ -223,6 +225,8 @@ On a 64 GB M4 Max, the median time for one full-size attention layer was 1,230 m
 In a two-step stage 2 render with streaming enabled, full attention took 330 seconds with both kernels and 344 seconds with the rotary optimization alone. The saved tensors matched byte for byte. The windowed preview took 282 seconds. It followed the same direction of motion but changed the reflections and background. These times cover one run per setting, from model loading through latent export, excluding video decoding.
 
 Run `.venv/bin/python tests/benchmark_mps_attention.py` with the stage 2 checkpoint installed to repeat the benchmark. It uses synthetic inputs, checks that full attention matches Diffusers exactly and times eight calls per setting.
+
+Add `--dense` to compare processing all heads together with reusing the buffers. In two runs on the M4 Max, median times for packing and dense attention stayed within 1.4% of each other for both batch sizes. The memory savings were consistent. Both runs matched PyTorch exactly for dense attention and Diffusers for the layer’s video and text outputs.
 
 **Feed-forward layers on the M4 Max.** The editor and CLI use Metal for both feed-forward projections in ControlNet and the transformer. The first projection applies the GELU activation before writing its output, saving a large intermediate tensor. At startup, both projections must match PyTorch exactly on a test input. Other GPUs, unsupported shapes and failed checks keep the standard Diffusers layers.
 
