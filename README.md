@@ -183,7 +183,16 @@ Preset outputs use `_preview`, `_balanced` or `_quality` so trying another prese
 
 #### Render timings
 
-Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Max. These stage 2 timings include decoding and predate the presets. The 2- and 50-step clips used the original offload settings. The 10- and 20-step clips used streaming.
+**Preview vs. Balanced.** We ran each preset once on a 64 GB M4 Max using the same stage 2 unicorn image, rightward trajectory, prompt and seed (18). Both used BF16 weights and streaming. Times include model loading, denoising, a separate VAE decode and MP4 export. Memory is the highest sampled MPS driver allocation.
+
+| Preset | Wall time | MPS memory | Predictions reused | Guidance ended after | Mean horizontal error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Preview | 16 min 28 s | 30.0 GB | 2 of 10 | Step 9 | 3.7 px |
+| Balanced | 24 min 56 s | 30.0 GB | 6 of 20 | Step 8 | 1.6 px |
+
+Preview saved **8 min 28 s** on this clip. Balanced kept more detail in the reflections and followed the path more closely. We tracked the unicorn’s eye by template matching in all 49 frames and compared its horizontal displacement from frame one with the trajectory box’s displacement. The table shows the mean absolute difference. The eye is a proxy for the float’s motion and can shift as the head turns.
+
+**Earlier runs.** These stage 2 timings for the same unicorn include decoding and predate the presets. The 2- and 50-step clips used the original offload settings. The 10- and 20-step clips used streaming.
 
 | Steps | Wall time | What to look for |
 | ----: | --------: | ---------------- |
