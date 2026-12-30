@@ -11,6 +11,8 @@ from diffusers.models.attention import FeedForward
 from torch import nn
 from torch.nn import functional as F
 
+from .mps_int8 import Int8Linear
+
 
 def _project(kernel, x, weight, bias):
     # One 64-thread group writes 32 rows and 64 output channels.
@@ -69,8 +71,8 @@ def _supported(net):
         len(net) == 4
         and type(net[0]) is GELU
         and net[0].approximate == "tanh"
-        and type(net[0].proj) is nn.Linear
-        and type(net[2]) is nn.Linear
+        and type(net[0].proj) in (nn.Linear, Int8Linear)
+        and type(net[2]) in (nn.Linear, Int8Linear)
         and all(type(d) is nn.Dropout and d.p == 0 for d in (net[1], net[3]))
         and net[0].proj.weight.shape == (12288, 3072)
         and net[2].weight.shape == (3072, 12288)
@@ -115,14 +117,27 @@ class MPSFeedForward(FeedForward):
         # meta tensors. Let Diffusers invoke the hooks that materialize them.
         if not all(
             t.device == x.device and t.dtype == torch.bfloat16 and t.is_contiguous()
-            for t in (x, up.weight, up.bias, down.weight, down.bias)
+            for t in (x, up.bias, down.bias)
         ):
             return super().forward(x)
+        for layer in (up, down):
+            dtype = torch.int8 if isinstance(layer, Int8Linear) else torch.bfloat16
+            if (
+                layer.weight.device != x.device
+                or layer.weight.dtype != dtype
+                or not layer.weight.is_contiguous()
+            ):
+                return super().forward(x)
         lib = _library()
         if lib is None:
             return super().forward(x)
-        expanded = _project(lib.expand_gelu, x, up.weight, up.bias)
-        return _project(lib.contract, expanded, down.weight, down.bias)
+        # Unpack one projection at a time. Metal always receives BF16.
+        expanded = _project(lib.expand_gelu, x, _weight(up), up.bias)
+        return _project(lib.contract, expanded, _weight(down), down.bias)
+
+
+def _weight(layer):
+    return layer.unpack() if isinstance(layer, Int8Linear) else layer.weight
 
 
 def enable_mps_feed_forward(pipe):

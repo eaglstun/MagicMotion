@@ -28,6 +28,9 @@ fi
 if [[ "${MAGICMOTION_CFG_CUTOFF:-}" == "1" ]]; then
   NAME="${NAME}_cfg_cutoff"
 fi
+if [[ "${MAGICMOTION_MPS_INT8:-}" == "1" ]]; then
+  NAME="${NAME}_int8"
+fi
 LATENTS="samples/latents_mask_${NAME}.pt"
 OUT="samples/demo/stage1/${NAME}_mps.mp4"
 
