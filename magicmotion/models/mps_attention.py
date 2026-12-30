@@ -37,27 +37,50 @@ def _rotary_kernel():
 
 
 _TOKENS = 226 + 13 * 30 * 45
+_HEADS_PER_GROUP = 16
 
 
-def _run_dense(lib, q, k, v):
+def _dispatch_dense(lib, q, k, v, packed_k, packed_v, output):
     # The shader processes 16 rows per SIMD group, four groups per threadgroup.
-    packed_k, packed_v = torch.empty_like(k), torch.empty_like(v)
     lib.pack_kv(k, v, packed_k, packed_v, threads=(k.numel() // 2,))
-    output = torch.empty_like(q)
     lib.dense(
         q,
         packed_k,
         packed_v,
         output,
-        threads=(((_TOKENS + 63) // 64) * 128, q.size(0) * q.size(1)),
+        threads=(((_TOKENS + 63) // 64) * 128, q.numel() // (_TOKENS * 64)),
         group_size=(128, 1),
     )
+
+
+def _run_dense(lib, q, k, v, *, heads_per_group=None):
+    output = torch.empty_like(q)
+    if heads_per_group is None:
+        _dispatch_dense(lib, q, k, v, torch.empty_like(k), torch.empty_like(v), output)
+        return output
+
+    # Each head attends to the entire sequence independently. Reuse the same
+    # two buffers on the MPS stream, including across the two guidance batches.
+    queries, keys, values, result = (x.flatten(0, 1) for x in (q, k, v, output))
+    packed_k = torch.empty_like(keys[:heads_per_group])
+    packed_v = torch.empty_like(values[:heads_per_group])
+    for first in range(0, len(queries), heads_per_group):
+        group = slice(first, first + heads_per_group)
+        _dispatch_dense(
+            lib,
+            queries[group],
+            keys[group],
+            values[group],
+            packed_k,
+            packed_v,
+            result[group],
+        )
     return output
 
 
 @lru_cache(maxsize=1)
 def _dense_library():
-    """Validate the GPU-specific fragment layout once, without advancing render RNG."""
+    """Return the verified library and optional head limit without advancing render RNG."""
     get_name = getattr(torch.backends.mps, "get_name", None)
     if get_name is None or get_name() != "Apple M4 Max":
         return None
@@ -67,19 +90,29 @@ def _dense_library():
         generator = torch.Generator().manual_seed(63)
         q, k, v = [
             torch.randn(
-                1, 1, _TOKENS, 64, dtype=torch.bfloat16, generator=generator
+                1, 2, _TOKENS, 64, dtype=torch.bfloat16, generator=generator
             ).to("mps")
             for _ in range(3)
         ]
         reference = F.scaled_dot_product_attention(q, k, v)
-        if torch.equal(_run_dense(lib, q, k, v), reference):
-            return lib
-        warnings.warn(
-            "Dense Metal attention failed its output check, using PyTorch SDPA"
-        )
+        if not torch.equal(_run_dense(lib, q, k, v), reference):
+            warnings.warn(
+                "Dense Metal attention failed its output check, using PyTorch SDPA"
+            )
+            return None
     except (OSError, RuntimeError, SyntaxError, ValueError) as error:
         warnings.warn(f"Dense Metal attention unavailable, using PyTorch SDPA: {error}")
-    return None
+        return None
+
+    # Verify nonzero storage offsets and buffer reuse with two small groups.
+    try:
+        if torch.equal(_run_dense(lib, q, k, v, heads_per_group=1), reference):
+            return lib, _HEADS_PER_GROUP
+    except (RuntimeError, ValueError) as error:
+        warnings.warn(f"Grouped Metal attention unavailable, using all heads: {error}")
+    else:
+        warnings.warn("Grouped Metal attention failed its output check, using all heads")
+    return lib, None
 
 
 def _full_attention(q, k, v):
@@ -94,9 +127,10 @@ def _full_attention(q, k, v):
             for x in (q, k, v)
         )
     ):
-        lib = _dense_library()
-        if lib is not None:
-            return _run_dense(lib, q, k, v)
+        backend = _dense_library()
+        if backend is not None:
+            lib, heads_per_group = backend
+            return _run_dense(lib, q, k, v, heads_per_group=heads_per_group)
     return F.scaled_dot_product_attention(q, k, v)
 
 
