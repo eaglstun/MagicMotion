@@ -33,10 +33,22 @@ def main():
         assign=True,
     )
     del state
-    original.to("mps", dtype=torch.bfloat16).eval()
+    original.bfloat16().eval()
+    for storage in ("BF16", "INT8"):
+        if storage == "INT8":
+            original.cpu()
+            original.net[0].proj = ff.Int8Linear(original.net[0].proj)
+            original.net[2] = ff.Int8Linear(original.net[2])
+        original.to("mps")
+        for batch in (1, 2):
+            print(f"{storage} weights, batch {batch}")
+            benchmark(original, batch)
+
+
+def benchmark(original, batch):
     optimized = ff.MPSFeedForward(original)
     torch.manual_seed(14)
-    x = torch.randn(2, 226 + 13 * 30 * 45, 3072, device="mps", dtype=torch.bfloat16)
+    x = torch.randn(batch, 226 + 13 * 30 * 45, 3072, device="mps", dtype=torch.bfloat16)
 
     # Warm up both paths. Ensure fallback cannot produce a spurious speedup.
     expected = original(x)

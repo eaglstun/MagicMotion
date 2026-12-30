@@ -15,11 +15,13 @@ from .mps_int8 import Int8Linear
 
 
 def _project(kernel, x, weight, bias):
-    # One 64-thread group writes 32 rows and 64 output channels.
+    # The last group can overlap the preceding tile on reads only.
     out = x.new_empty((*x.shape[:-1], weight.size(0)))
     rows = x.numel() // x.size(-1)
     kernel(
-        x, weight, bias, out, threads=(weight.size(0), rows // 32), group_size=(64, 1)
+        x, weight, bias, out, rows,
+        threads=(weight.size(0), (rows + 31) // 32),
+        group_size=(64, 1),
     )
     return out
 
@@ -32,7 +34,8 @@ def _matches_pytorch(lib):
     def sample(*shape):
         return torch.randn(*shape, generator=generator, dtype=torch.bfloat16).to("mps")
 
-    x = sample(256, 3072)
+    # Exercise full tiles and the same 16-row tail as a single prompt.
+    x = sample(240, 3072)
     weight = sample(12288, 3072) / 64
     bias = sample(12288)
     expected = F.gelu(F.linear(x, weight, bias), approximate="tanh")
@@ -63,6 +66,14 @@ def _library():
     except (OSError, RuntimeError, SyntaxError, ValueError) as error:
         warnings.warn(f"Metal feed-forward unavailable, keeping Diffusers: {error}")
     return None
+
+
+def _supported_shape(shape):
+    if len(shape) != 3 or shape[-1] != 3072:
+        return False
+    # Only the single prompt left after CFG cutoff needs a partial tile.
+    rows = shape[0] * shape[1]
+    return shape[:2] == (1, 17776) or (32 <= rows <= 2 * 17776 and rows % 32 == 0)
 
 
 def _supported(net):
@@ -99,11 +110,7 @@ class MPSFeedForward(FeedForward):
             or torch.is_grad_enabled()
             or x.device.type != "mps"
             or torch.is_autocast_enabled("mps")
-            or x.ndim != 3
-            or x.shape[-1] != 3072
-            # Limit the fixed-grid kernel to at most one guided clip.
-            or not 0 < x.shape[0] * x.shape[1] <= 2 * 17776
-            or (x.shape[0] * x.shape[1]) % 32
+            or not _supported_shape(x.shape)
             or not _supported(self.net)
             or any(
                 hasattr(m, "_hf_hook") or m._forward_hooks or m._forward_pre_hooks
