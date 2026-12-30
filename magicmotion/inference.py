@@ -25,8 +25,8 @@ from diffusers.schedulers import CogVideoXDPMScheduler
 from diffusers.utils import export_to_video, load_image, load_video
 from models.magicmotion_transformer_3d import MagicMotionTransformer3DModel
 from models.trajectory_controlnet import TrajectoryControlnet
-from pipelines.denoising_cache import cache_from_env, cache_suffix
 from pipelines.pipeline_magicmotion import MagicMotionPipeline
+from render_presets import preset_name, render_settings
 from transformers import T5EncoderModel, T5Tokenizer
 
 
@@ -128,17 +128,20 @@ def main(args):
     if latents_only and len(validation_args) != 1:
         raise ValueError("MAGICMOTION_LATENTS_ONLY requires exactly one CSV row.")
 
-    pipe = load_pipeline(args)
+    preset = preset_name(args)
+    settings = render_settings(
+        preset, get_device(), dynamic_cfg=args.use_dynamic_cfg, guidance_scale=args.guidance_scale
+    )
+    if preset:
+        print(f"[ MagicMotion ] {preset.title()} preset: {settings}")
+    pipe = load_pipeline(
+        args, windowed_attention=settings.windowed, int8_weights=settings.int8
+    )
     model_config = pipe.transformer.config
     num_frames = 49
     fps = 8
 
-    num_inference_steps = int(os.environ.get("MAGICMOTION_STEPS", "50"))
-    denoising_cache = cache_from_env()
-    cfg_cutoff = os.environ.get("MAGICMOTION_CFG_CUTOFF") == "1"
-    suffix = cache_suffix(denoising_cache) + ("_cfg_cutoff" if cfg_cutoff else "")
-    if os.environ.get("MAGICMOTION_MPS_INT8") == "1" and get_device().type == "mps":
-        suffix += "_int8"
+    suffix = settings.suffix(preset)
     for row in validation_args.itertuples(index=False):
         output_path = row.output_path
         if not latents_only:
@@ -161,9 +164,9 @@ def main(args):
             trajectory_maps=load_video(row.validation_trajectory_maps),
             controlnet_weights=float(row.controlnet_weights),
             num_frames=num_frames,
-            num_inference_steps=num_inference_steps,
-            denoising_cache=denoising_cache,
-            cfg_cutoff=cfg_cutoff,
+            num_inference_steps=settings.steps,
+            denoising_cache=settings.cache,
+            cfg_cutoff=settings.cfg_cutoff,
             generator=torch.Generator().manual_seed(int(row.seed)),
             output_type="latent" if latents_only else "np",
             offload_after_inference=not (latents_only and pipe.stream_controlnet),

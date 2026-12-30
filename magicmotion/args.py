@@ -83,7 +83,7 @@ def _get_dataset_args(parser: argparse.ArgumentParser) -> None:
         nargs="+",
         type=int,
         default=[49],
-        help="CogVideoX1.5 need to guarantee that ((num_frames - 1) // self.vae_scale_factor_temporal + 1) % patch_size_t == 0, such as 53"
+        help="CogVideoX1.5 requires ((num_frames - 1) // self.vae_scale_factor_temporal + 1) %% patch_size_t == 0, e.g. 53."
     )
     parser.add_argument(
         "--load_tensors",
@@ -122,6 +122,14 @@ def _get_dataset_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _get_validation_args(parser: argparse.ArgumentParser) -> None:
+    from render_presets import PRESETS
+
+    parser.add_argument(
+        "--preset",
+        type=str.lower,
+        choices=tuple(PRESETS),
+        help="Select Preview (10 steps), Balanced (20) or Quality (50). Overrides manual render settings.",
+    )
     parser.add_argument(
         "--validation_prompt",
         type=str,
@@ -570,7 +578,7 @@ def _get_configuration_args(parser: argparse.ArgumentParser) -> None:
 
 
 def get_args():
-    parser = argparse.ArgumentParser(description="Simple example of a training script for CogVideoX.")
+    parser = argparse.ArgumentParser(description="Render a trajectory-controlled video with MagicMotion.")
 
     _get_model_args(parser)
     _get_dataset_args(parser)

@@ -4,7 +4,7 @@
 
 **Why this fork?** The [original MagicMotion](https://github.com/quanhaol/MagicMotion) uses NVIDIA’s CUDA. This fork runs the same models locally on an Apple Silicon Mac using PyTorch’s MPS backend. Since the Mac’s CPU and GPU share memory, the editor saves its work and unloads the big models before decoding the video. If the GPU still runs out of room, the CPU can finish the job without starting over.
 
-☞ **[Set up your Mac](#apple-silicon-mps--cpu) and try a two-step preview first.** Run `MAGICMOTION_STEPS=2 bash magicmotion/scripts/app/app.sh` to check the motion before committing to all 50 steps. On a 64 GB M4 Max, our 50-step render took 2 hours 24 minutes with the original settings and about 1 hour 5 minutes with the preview options below. (The unicorn still took six seconds to cross the pool.)
+☞ **[Set up your Mac](#apple-silicon-mps--cpu) and try Preview first.** Run `bash magicmotion/scripts/app/app.sh --preset preview` to check the motion in 10 steps. Switch to Balanced or Quality in the editor when you like the path. (The unicorn still takes six seconds to cross the pool.)
 
 <img src="assets/teaser2.webp" width="100%" alt="Teaser Image">
 <br>
@@ -157,9 +157,33 @@ The mask launcher runs the single-row mammoth demo on MPS, releases the models, 
 
 For interactive box control, run `bash magicmotion/scripts/app/app.sh` and open [the local editor](http://127.0.0.1:7860). SAM loads on the first selection and CogVideoX loads when you click Generate. On MPS, the app saves the latents in `samples/app/`, releases the denoising models and tries a VAE-only decode, with CPU recovery if GPU memory runs out. Use one editor session at a time because the app shares its input and output files.
 
-**Choosing a step count.** Use the editor’s **Denoising steps** slider or set `MAGICMOTION_STEPS` before launching. Try 2 to check the direction of motion and 10 for a sharper preview. Every setting produces 49 frames at 720 × 480. More steps give the model more time to refine each frame.
+#### Render presets
 
-Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Max. These stage 2 timings include decoding. The 2- and 50-step clips used the original offload settings. The 10- and 20-step clips used streaming.
+Choose **Render preset** in step 3 of the editor. All three modes generate 49 frames at 720 × 480. They leave your image, path, prompt and seed alone.
+
+| Preset | Steps | Attention | Denoising cache | Guidance cutoff | When to use it |
+| --- | ---: | --- | --- | --- | --- |
+| Preview | 10 | Windowed on supported Macs | Adaptive | On | Check the direction and timing of the motion. |
+| Balanced | 20 | Full | Adaptive | On | Refine a shot while keeping the whole clip in view. |
+| Quality | 50 | Full | Off | Off | Render the final clip with fresh predictions throughout. |
+
+Preview falls back to full attention when windowed attention is unavailable. Preview and Balanced can change motion or detail. Dynamic guidance disables caching and cutoff, and guidance scales of 1 or less disable cutoff. The presets keep the original weights. To save memory, select a preset and turn on **Use 8-bit weights** under **Render settings** on a Mac.
+
+Change any setting or move the step slider to customize a preset. The selector shows **Custom** when the settings no longer match a preset. Select a named preset again to restore all its settings.
+
+```bash
+bash magicmotion/scripts/app/app.sh --preset preview
+bash run_mask_mps.sh balanced
+bash magicmotion/scripts/inference/inference_box.sh --preset quality
+```
+
+The editor and CSV scripts also accept `MAGICMOTION_PRESET=balanced`. A command-line preset takes priority over that variable. Named presets replace the individual step, cache, cutoff, windowed attention and INT8 settings. The Metal opt-out `MAGICMOTION_MPS_ATTENTION=0` still applies. With no preset, the existing environment controls work as before. A numeric first argument to the Mac mask launcher selects manual steps even if a preset is set in the environment.
+
+Preset outputs use `_preview`, `_balanced` or `_quality` so trying another preset keeps the previous clip. Explicit latent paths stay unchanged. For a quick two-step check, try `bash run_mask_mps.sh 2`.
+
+#### Render timings
+
+Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Max. These stage 2 timings include decoding and predate the presets. The 2- and 50-step clips used the original offload settings. The 10- and 20-step clips used streaming.
 
 | Steps | Wall time | What to look for |
 | ----: | --------: | ---------------- |
@@ -252,6 +276,7 @@ To compare both paths on an existing clip, run `.venv/bin/python tests/benchmark
 | Variable                          | Effect                                                            |
 | --------------------------------- | ----------------------------------------------------------------- |
 | `MAGICMOTION_DEVICE`              | Force a device (`cuda` / `mps` / `cpu`).                          |
+| `MAGICMOTION_PRESET`              | Select `preview`, `balanced` or `quality`. Leave unset for manual settings. |
 | `MAGICMOTION_STEPS`               | CLI step count and editor slider default (normally `50`).          |
 | `MAGICMOTION_DENOISING_CACHE`     | Set to `1` for Standard or `adaptive` for up to two consecutive reuses. Requires 8 or more steps. Off by default. |
 | `MAGICMOTION_CFG_CUTOFF`          | Set to `1` to allow early guidance cutoff for previews with 9 or more steps. Off by default. |

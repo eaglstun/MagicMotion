@@ -8,4 +8,4 @@ $PY magicmotion/app.py \
     --pretrained_model_name_or_path  $MODEL_PATH \
     --pretrained_controlnet_path $controlnet_path \
     --pretrained_perception_head_path $perception_head_path \
-    --use_perception_head
+    --use_perception_head "$@"
