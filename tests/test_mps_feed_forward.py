@@ -31,6 +31,15 @@ def pipeline(*blocks):
 
 
 class FeedForwardTests(unittest.TestCase):
+    def test_supported_shapes_before_and_after_guidance_cutoff(self):
+        for shape in [(2, 17776, 3072), (1, 17776, 3072), (1, 32, 3072)]:
+            self.assertTrue(ff._supported_shape(torch.Size(shape)), shape)
+        for shape in [
+            (1, 0, 3072), (1, 16, 3072), (1, 17775, 3072), (2, 8888, 3072),
+            (4, 17776, 3072), (1, 17776, 1024), (17776, 3072),
+        ]:
+            self.assertFalse(ff._supported_shape(torch.Size(shape)), shape)
+
     @patch.dict(os.environ, MAGICMOTION_MPS_FF="0")
     @patch.object(ff, "_library")
     def test_opt_out_never_compiles(self, library):
@@ -114,9 +123,10 @@ class FeedForwardTests(unittest.TestCase):
         wrapped = ff.MPSFeedForward(layer)
         x = torch.randn(2, 128, 3072, device="mps", dtype=torch.bfloat16)
         with patch.object(ff, "_project", wraps=ff._project) as project:
-            torch.testing.assert_close(wrapped(x), layer(x), rtol=0, atol=0)
-            self.assertEqual(project.call_count, 2)
-            project.reset_mock()
+            for sample in (x, torch.randn(1, 17776, 3072, device="mps", dtype=x.dtype)):
+                torch.testing.assert_close(wrapped(sample), layer(sample), rtol=0, atol=0)
+                self.assertEqual(project.call_count, 2)
+                project.reset_mock()
             for sample in (x[:, :-1].contiguous(), x[:, ::2]):
                 torch.testing.assert_close(
                     wrapped(sample), layer(sample), rtol=0, atol=0

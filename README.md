@@ -4,7 +4,7 @@
 
 **Why this fork?** The [original MagicMotion](https://github.com/quanhaol/MagicMotion) uses NVIDIA’s CUDA. This fork runs the same models locally on an Apple Silicon Mac using PyTorch’s MPS backend. Since the Mac’s CPU and GPU share memory, the editor saves its work and unloads the big models before decoding the video. If the GPU still runs out of room, the CPU can finish the job without starting over.
 
-☞ **[Set up your Mac](#apple-silicon-mps--cpu) and try a two-step preview first.** Run `MAGICMOTION_STEPS=2 bash magicmotion/scripts/app/app.sh` to check the motion before committing to all 50 steps. On a 64 GB M4 Max, our full render took about 2 hours and 24 minutes for six seconds of video. (The unicorn was in no particular hurry.)
+☞ **[Set up your Mac](#apple-silicon-mps--cpu) and try a two-step preview first.** Run `MAGICMOTION_STEPS=2 bash magicmotion/scripts/app/app.sh` to check the motion before committing to all 50 steps. On a 64 GB M4 Max, our 50-step render took 2 hours 24 minutes with the original settings and about 1 hour 5 minutes with the preview options below. (The unicorn still took six seconds to cross the pool.)
 
 <img src="assets/teaser2.webp" width="100%" alt="Teaser Image">
 <br>
@@ -166,7 +166,11 @@ Here’s how long the same unicorn float took to cross the pool on a 64 GB M4 Ma
 | 2 | ~7 min | Direction of travel, with soft detail |
 | 10 | 23 min 54 s | A sharper float and background |
 | 20 | 45 min 55 s | More detail in the leaves and reflections |
-| 50 | ~2 h 24 min | Full run at the default step count |
+| 50 | 2 h 24 min 03 s | Full run at the default step count |
+
+**How much time did we save?** A second 50-step run took **1 h 04 min 42 s** from model loading through MP4 export, a 55% reduction for this clip. Both runs used the same image, trajectory, prompt and seed. The float followed a similar path, with visible changes in the reflections and foliage.
+
+The faster run used streaming, full Metal attention, Metal feed-forward layers, INT8 weights and Metal VAE decoding. The denoising cache reused predictions on 15 steps and classifier-free guidance ended after step 16. This measurement predates Metal feed-forward support for the single prompt that remains after guidance ends.
 
 **Denoising cache for previews.** Choose at least 8 steps and tick **Reuse stable denoising predictions** in the editor, or run `MAGICMOTION_DENOISING_CACHE=1 bash run_mask_mps.sh 10`. The editor, mask launcher and CSV runner add `_cached` to preview filenames. Paths you set explicitly for saved latents stay unchanged. Leave caching off for final renders because it can change motion and detail.
 
@@ -210,7 +214,16 @@ Run `.venv/bin/python tests/benchmark_mps_attention.py` with the stage 2 checkpo
 
 **Feed-forward layers on the M4 Max.** The editor and CLI use Metal for both feed-forward projections in ControlNet and the transformer. The first projection applies the GELU activation before writing its output, saving a large intermediate tensor. At startup, both projections must match PyTorch exactly on a test input. Other GPUs, unsupported shapes and failed checks keep the standard Diffusers layers.
 
-On a 64 GB M4 Max, median feed-forward layer time fell from 484 ms to 456 ms across eight calls per setting. Run `.venv/bin/python tests/benchmark_mps_feed_forward.py` with the stage 2 checkpoint installed to repeat the test. It uses synthetic input, checks that both kernels ran and compares the output with Diffusers.
+When guidance ends, the feed-forward layer goes from two prompts to one. Metal now handles the last 16 rows of the single prompt’s 17,776 tokens without padding the input. Here are median times for one stage 2 feed-forward layer on a 64 GB M4 Max, with eight calls per setting.
+
+| Prompts | Weight storage | Diffusers | Metal |
+| --- | --- | ---: | ---: |
+| One, after guidance ends | BF16 | 206.7 ms | 195.8 ms |
+| One, after guidance ends | INT8 | 216.5 ms | 200.9 ms |
+| Two, with guidance | BF16 | 415.1 ms | 378.4 ms |
+| Two, with guidance | INT8 | 435.5 ms | 395.9 ms |
+
+Run `.venv/bin/python tests/benchmark_mps_feed_forward.py` with the stage 2 checkpoint installed to repeat the test. It uses synthetic inputs, checks that both Metal projections ran and requires an exact match with Diffusers using the same weights. Each INT8 timing includes unpacking the weights.
 
 In two pairs of two-step stage 2 renders, the highest sampled MPS driver allocation fell from 31.4 GB to 30.0 GB both times. All four latent tensors matched byte for byte. Time savings varied with run order. Metal saved 42 seconds in the first pair and less than a second when we reversed the order. These timings include model loading through latent export and exclude video decoding.
 

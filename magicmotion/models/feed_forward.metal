@@ -1,5 +1,5 @@
 // CogVideoX-5B BF16 feed-forward projections. Each group of 64 threads
-// writes a 32 x 64 output tile. The host only dispatches complete tiles.
+// computes a 32 x 64 output tile.
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -27,7 +27,10 @@ inline void project(device bfloat *x, device bfloat *weight, device bfloat *bias
     constexpr int depth = activate ? inputs : inputs / 2;
     constexpr auto desc = matmul2d_descriptor(32, 64, depth, false, true, true);
     matmul2d<desc, execution_simdgroups<2>> op;
-    int row = tile.y * 32, col = tile.x * 64;
+    // For 17,776 rows, read the last full tile and only write its last
+    // 16 rows. No out-of-bounds slices or duplicate stores between groups.
+    uint first = tile.y * 32;
+    int row = min(first, rows - 32u), col = tile.x * 64;
     auto A = X.slice<depth, 32>(0, row);
     auto B = W.slice<depth, 64>(0, col);
     auto acc = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
@@ -47,6 +50,7 @@ inline void project(device bfloat *x, device bfloat *weight, device bfloat *bias
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
         auto coord = acc.get_multidimensional_index(i);
+        if (row + coord[1] < first) continue;
         int channel = col + coord[0];
         bfloat value = bfloat(acc[i] + float(bias[channel]));
         out[(row + coord[1]) * outputs + channel] = activate ? gelu(value) : value;
@@ -54,13 +58,13 @@ inline void project(device bfloat *x, device bfloat *weight, device bfloat *bias
 }
 
 kernel void expand_gelu(device bfloat *x, device bfloat *weight, device bfloat *bias,
-                        device bfloat *out, uint2 tile [[threadgroup_position_in_grid]],
-                        uint2 grid [[threads_per_grid]]) {
-    project<3072, 12288, true>(x, weight, bias, out, tile, grid.y * 32);
+                        device bfloat *out, constant uint &rows,
+                        uint2 tile [[threadgroup_position_in_grid]]) {
+    project<3072, 12288, true>(x, weight, bias, out, tile, rows);
 }
 
 kernel void contract(device bfloat *x, device bfloat *weight, device bfloat *bias,
-                     device bfloat *out, uint2 tile [[threadgroup_position_in_grid]],
-                     uint2 grid [[threads_per_grid]]) {
-    project<12288, 3072, false>(x, weight, bias, out, tile, grid.y * 32);
+                     device bfloat *out, constant uint &rows,
+                     uint2 tile [[threadgroup_position_in_grid]]) {
+    project<12288, 3072, false>(x, weight, bias, out, tile, rows);
 }
