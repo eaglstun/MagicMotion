@@ -20,7 +20,7 @@ from diffusers.utils import export_to_video
 from diffusers.video_processor import VideoProcessor
 
 
-def decode_latents_file(latents_path, output_path, fps=8, device=None):
+def decode_latents_file(latents_path, output_path, fps=8, device=None, *, report_progress=None):
     """Load a VAE only and decode persisted latents into a video file.
 
     Reusable by both the CLI and callers that need to recover from a failed
@@ -29,6 +29,8 @@ def decode_latents_file(latents_path, output_path, fps=8, device=None):
     by ``get_device()``.
     """
     device = device or get_device()
+    if report_progress:
+        report_progress(f"Loading video decoder on {device.type.upper()}")
     # bf16 conv on CPU is emulated and extremely slow; use float32 there. GPUs keep bf16.
     dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
     print(f"[ decode ] device={device} dtype={dtype}  latents={latents_path}  -> {output_path}")
@@ -52,27 +54,36 @@ def decode_latents_file(latents_path, output_path, fps=8, device=None):
     latents = latents.permute(0, 2, 1, 3, 4)  # [B, C, F, H, W]
     latents = 1 / scaling_factor * latents
 
+    if report_progress:
+        report_progress(f"Decoding video on {device.type.upper()}")
     with torch.no_grad():
         frames = vae.decode(latents).sample
 
     video = video_processor.postprocess_video(video=frames, output_type="np")
+    if report_progress:
+        report_progress("Exporting MP4")
     export_to_video(video[0], output_path, fps=fps)
     print(f"[ decode ] wrote {output_path}")
     return output_path
 
 
-def decode_with_cpu_fallback(latents_path, output_path, fps=8, device=None):
+def decode_with_cpu_fallback(latents_path, output_path, fps=8, device=None, *, report_progress=None):
     """Retry only MPS memory failures, after releasing the failed decoder."""
     device = device or get_device()
     try:
-        return decode_latents_file(latents_path, output_path, fps=fps, device=device)
+        return decode_latents_file(
+            latents_path, output_path, fps=fps, device=device, report_progress=report_progress
+        )
     except RuntimeError as error:
         if device.type != "mps" or "out of memory" not in str(error).lower():
             raise
     # The traceback holds the MPS tensors until we leave the except block.
     print("[ decode ] MPS ran out of memory, retrying on CPU")
     reclaim_memory(device)
-    return decode_latents_file(latents_path, output_path, fps=fps, device=torch.device("cpu"))
+    return decode_latents_file(
+        latents_path, output_path, fps=fps, device=torch.device("cpu"),
+        report_progress=report_progress,
+    )
 
 
 def main():

@@ -742,6 +742,7 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         offload_after_inference: bool = True,
         denoising_cache: Union[bool, Literal["adaptive"]] = False,
         cfg_cutoff: bool = False,
+        report_progress: Callable[..., None] | None = None,
     ) -> Union[CogVideoXPipelineOutput, Tuple]:
         """
         Function invoked when calling the pipeline for generation.
@@ -807,6 +808,10 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
                 when guidance has little effect on every video. Requires fixed CFG,
                 CogVideoX DPM velocity prediction and no step callback. Independent
                 of denoising_cache. Negative prompts stop applying after cutoff.
+            report_progress (`Callable`, *optional*):
+                Receives a stage label and, during denoising, the one-based step and
+                total. Unlike a step callback it never receives or replaces tensors,
+                so caching and guidance cutoff remain available.
             offload_after_inference (`bool`, defaults to `True`):
                 Set to False only when discarding this pipeline immediately after generation.
                 This avoids copying the denoising weights back to CPU before freeing them.
@@ -887,6 +892,8 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         do_classifier_free_guidance = guidance_scale > 1.0
 
         # 3. Encode input prompt
+        if report_progress:
+            report_progress("Encoding prompt")
         prompt_embeds, negative_prompt_embeds = self.encode_prompt(
             prompt=prompt,
             negative_prompt=negative_prompt,
@@ -907,6 +914,8 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         self._num_timesteps = len(timesteps)
 
         # 5. Prepare latents
+        if report_progress:
+            report_progress("Encoding image")
         latent_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1
 
         # For CogVideoX 1.5, the latent frames should be padded to make it divisible by patch_size_t
@@ -941,6 +950,8 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
         # save_tensor_as_images_with_pca(image_latents, "visualization/duck/image_latents")
 
         # Encode controlnet frames
+        if report_progress:
+            report_progress("Encoding trajectory")
         controlnet_latents = self.prepare_trajectory_latents(
             trajectory_maps,
             batch_size * num_videos_per_prompt,
@@ -1001,6 +1012,8 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             for i, t in enumerate(timesteps):
                 if self.interrupt:
                     continue
+                if report_progress:
+                    report_progress("Denoising", i + 1, len(timesteps))
 
                 if reuses_left:
                     noise_pred = cached_velocity(
@@ -1169,6 +1182,8 @@ class MagicMotionPipeline(DiffusionPipeline, CogVideoXLoraLoaderMixin):
             print(f"[ MagicMotion ] Reused clean predictions on {cache_hits}/{len(timesteps)} steps")
 
         if not output_type == "latent":
+            if report_progress:
+                report_progress("Decoding video")
             if self.stream_controlnet:
                 # The independent hooks keep both models resident until we
                 # explicitly make room for the VAE.

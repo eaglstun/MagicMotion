@@ -82,6 +82,23 @@ def render(pipe, steps=10, **options):
 
 
 class GuidanceCutoffTests(unittest.TestCase):
+    def test_reporting_steps_preserves_both_preview_optimizations(self):
+        pipe = tiny_pipeline(prompts=(0.05,))
+        options = {"denoising_cache": "adaptive", "cfg_cutoff": True}
+        baseline, rng = render(pipe, 20, **options)
+        pipe.transformer.reset_mock()
+        report = Mock()
+        frames, next_rng = render(pipe, 20, report_progress=report, **options)
+        self.assertTrue(torch.equal(frames, baseline))
+        self.assertTrue(torch.equal(next_rng, rng))
+        self.assertEqual(pipe.transformer.call_count, 13)
+        self.assertEqual(pipe.transformer.call_args.kwargs["timestep"].size(0), 1)
+        self.assertEqual(
+            [call.args for call in report.call_args_list],
+            [("Encoding prompt",), ("Encoding image",), ("Encoding trajectory",)]
+            + [("Denoising", n, 20) for n in range(1, 21)],
+        )
+
     def test_decision_depends_on_clean_prediction_for_every_video(self):
         latents = torch.ones(2, 3, dtype=torch.bfloat16)
         guided = torch.zeros(2, 3)
