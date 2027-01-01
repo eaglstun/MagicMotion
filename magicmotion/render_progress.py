@@ -126,12 +126,23 @@ class RenderProgress:
             self.stage = stage
             self.ended = time.monotonic()
 
-    def publish(self, source, destination):
+    def elapsed(self):
+        now = self.ended if self.ended is not None else time.monotonic()
+        return now - self.started
+
+    def publish(self, source, destination, *, archive=None):
         # Cancel and publication are mutually exclusive. A late click must
         # never replace the last good video and then report cancellation.
         with self.lock:
             self.check()
-            os.replace(source, destination)
+            if archive:
+                os.rename(*archive)
+            try:
+                os.replace(source, destination)
+            except OSError:
+                if archive:
+                    os.rename(archive[1], archive[0])
+                raise
             self.stage = "Complete"
             self.ended = time.monotonic()
 

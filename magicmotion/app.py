@@ -3,6 +3,8 @@ import os
 import shutil
 import sys
 import tempfile
+from html import escape
+from pathlib import Path
 
 import cv2
 import gradio as gr
@@ -20,6 +22,7 @@ from args import get_args
 from device_utils import get_device, reclaim_memory
 from diffusers.utils import export_to_video, load_image, load_video
 from inference import load_pipeline
+from render_history import RenderHistory
 from render_presets import (
     PRESETS,
     RenderSettings,
@@ -113,15 +116,17 @@ def preprocess_first_frame(image, width=720, height=480):
     image_pil = image_pil.resize((width, height), Image.BILINEAR)
     image_pil.save(first_frame_path)
     print(f"Saved first frame to {first_frame_path}")
-    global SAM_labels
-    SAM_labels = []
-    global mask_colors
-    mask_colors = []
-    global masks_selected
-    masks_selected = []
-    global masks_selected_tmp
-    masks_selected_tmp = None
+    clear_selection()
     return first_frame_path, []
+
+
+def clear_selection():
+    """A restored trajectory is a finished map, with no live SAM selection."""
+    global masks_selected_tmp
+    SAM_labels.clear()
+    mask_colors.clear()
+    masks_selected.clear()
+    masks_selected_tmp = None
 
 
 def image_click(click_points, segment_flag, foreground_flag, evt: gr.SelectData):
@@ -312,6 +317,8 @@ def process_points(points, frames=49):
 
 
 def fn_vis_traj(traj_list, num_frames=49):
+    if not traj_list:
+        raise gr.Error("Select an object and draw a new trajectory first.")
     mask_image = cv2.imread(mask_image_path)
 
     imgs = []
@@ -370,6 +377,15 @@ def fn_vis_traj(traj_list, num_frames=49):
 
 
 CACHE_MODES = {"Off": False, "Standard": True, "Adaptive": "adaptive"}
+ESTIMATES = {
+    name.title(): f"**M4 Max reference** · {duration(seconds)} on a 64 GB Mac"
+    for name, seconds in BENCHMARK_SECONDS.items()
+}
+ESTIMATES["Custom"] = "Custom settings · Time estimates appear after the first step."
+
+
+def cache_label(settings):
+    return next(name for name, mode in CACHE_MODES.items() if mode == settings.cache)
 
 
 def editor_settings(name):
@@ -389,9 +405,6 @@ def render_controls():
     selected = matching_preset(defaults)
     device = get_device()
 
-    def cache_label(settings):
-        return next(name for name, mode in CACHE_MODES.items() if mode == settings.cache)
-
     preset = gr.Radio(
         label="Render preset",
         choices=[name.title() for name in PRESETS] + ["Custom"],
@@ -400,12 +413,7 @@ def render_controls():
              "with full attention and guidance. Faster modes may change motion and detail.",
         interactive=True,
     )
-    estimates = {
-        name.title(): f"**M4 Max reference** · {duration(seconds)} on a 64 GB Mac"
-        for name, seconds in BENCHMARK_SECONDS.items()
-    }
-    estimates["Custom"] = "Custom settings · Time estimates appear after the first step."
-    estimate = gr.Markdown(estimates[(selected or "custom").title()])
+    estimate = gr.Markdown(ESTIMATES[(selected or "custom").title()])
     steps = gr.Slider(
         minimum=1, maximum=max(50, defaults.steps), step=1,
         value=defaults.steps, label="Denoising steps", interactive=True,
@@ -442,9 +450,9 @@ def render_controls():
         s = editor_settings(name)
         profiles[name.title()] = [s.steps, s.windowed, cache_label(s), s.cfg_cutoff, s.int8]
     updates = {
-        label: [*values, gr.skip(), estimates[label]] for label, values in profiles.items()
+        label: [*values, gr.skip(), ESTIMATES[label]] for label, values in profiles.items()
     }
-    updates["Custom"] = [gr.skip() for _ in controls] + [gr.update(open=True), estimates["Custom"]]
+    updates["Custom"] = [gr.skip() for _ in controls] + [gr.update(open=True), ESTIMATES["Custom"]]
     preset.input(
         fn=None, inputs=preset, outputs=[*controls, details, estimate], api_name=False,
         js=f"(label) => ({json.dumps(updates)})[label]",
@@ -457,17 +465,17 @@ def render_controls():
             const label = Object.keys(profiles).find(name =>
                 profiles[name].every((v, i) => v === values[i])
             ) || "Custom";
-            return [label, ({json.dumps(estimates)})[label]];
+            return [label, ({json.dumps(ESTIMATES)})[label]];
         }}""",
     )
-    return controls
+    return controls, preset, estimate, details
 
 
 def model_run(
     prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *,
     windowed=None, denoising_cache=None, cfg_cutoff=None, int8_weights=None, job=None,
+    save_history=True,
 ):
-    global pipe, predictor
     if not os.path.isfile(traj_video_path):
         raise gr.Error('Visualize a trajectory or load an example first.')
     defaults = editor_settings(preset_name(model_args))
@@ -482,6 +490,46 @@ def model_run(
     preset = matching_preset(settings)
     job = job or RenderProgress()
     job.start(device, preset)
+    suffix = settings.suffix(preset)
+    stem, extension = os.path.splitext(output_path)
+    video_path = f"{stem}{suffix}{extension}"
+    directory = Path(video_path).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        # Snapshot before loading weights. A different example selected during
+        # the render must never change the recipe or the inputs being rendered.
+        bundle = Path(temp) / "render"
+        bundle.mkdir()
+        shutil.copyfile(first_frame_path, bundle / "first_frame.png")
+        shutil.copyfile(traj_video_path, bundle / "trajectory.mp4")
+        _render_video(
+            bundle, settings, suffix, device, job, prompt, seed, fps, num_frames, weight
+        )
+        if save_history:
+            RenderHistory(output_path).publish(
+                job, bundle, video_path, prompt=prompt, seed=seed, settings=settings,
+                preset=preset or "custom", device=str(device), fps=fps,
+                num_frames=num_frames, weight=weight, **model_recipe(),
+            )
+        else:
+            job.publish(bundle / "output.mp4", video_path)
+    return video_path
+
+
+def model_recipe():
+    return {
+        "model": model_args.pretrained_model_name_or_path,
+        "controlnet": model_args.pretrained_controlnet_path,
+        "perception_head": (
+            model_args.pretrained_perception_head_path if model_args.use_perception_head else None
+        ),
+        "guidance_scale": model_args.guidance_scale,
+        "use_dynamic_cfg": model_args.use_dynamic_cfg,
+    }
+
+
+def _render_video(bundle, settings, suffix, device, job, prompt, seed, fps, num_frames, weight):
+    global pipe, predictor
     if pipe is None:
         predictor = None
         reclaim_memory(get_device())
@@ -490,17 +538,15 @@ def model_run(
         )
 
     job.update("Preparing inputs")
-    if not os.path.exists(os.path.dirname(output_path)):
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
     pipeline_args = {
-        "image": load_image(first_frame_path),
+        "image": load_image(str(bundle / "first_frame.png")),
         "prompt": prompt,
         "guidance_scale": model_args.guidance_scale,
         "use_dynamic_cfg": model_args.use_dynamic_cfg,
         "height": 480,
         "width": 720,
         "max_sequence_length": pipe.transformer.config.max_text_seq_length,
-        "trajectory_maps": load_video(traj_video_path),
+        "trajectory_maps": load_video(str(bundle / "trajectory.mp4")),
         "controlnet_weights": float(weight),
     }
     print("Generating:", prompt)
@@ -524,27 +570,21 @@ def model_run(
             pipe = None
             reclaim_memory(device)
 
-    suffix = settings.suffix(preset)
-    stem, extension = os.path.splitext(output_path)
-    video_path = f"{stem}{suffix}{extension}"
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(video_path)) as temp:
-        pending = os.path.join(temp, "output.mp4")
-        if separate_decode:
-            from decode_saved_latents import decode_with_cpu_fallback
+    pending = str(bundle / "output.mp4")
+    if separate_decode:
+        from decode_saved_latents import decode_with_cpu_fallback
 
-            job.update("Saving latents")
-            latents_path = os.path.join(
-                os.path.dirname(video_path), f"latents_{settings.steps}steps{suffix}.pt"
-            )
-            torch.save(result.frames.cpu(), latents_path)
-            decode_with_cpu_fallback(
-                latents_path, pending, fps=fps, device=device, report_progress=job.update
-            )
-        else:
-            job.update("Exporting MP4")
-            export_to_video(result.frames[0], pending, fps=fps)
-        job.publish(pending, video_path)
-    return video_path
+        job.update("Saving latents")
+        latents_path = os.path.join(
+            os.path.dirname(output_path), f"latents_{settings.steps}steps{suffix}.pt"
+        )
+        torch.save(result.frames.cpu(), latents_path)
+        decode_with_cpu_fallback(
+            latents_path, pending, fps=fps, device=device, report_progress=job.update
+        )
+    else:
+        job.update("Exporting MP4")
+        export_to_video(result.frames[0], pending, fps=fps)
 
 
 def add_provided_example(example_name):
@@ -559,9 +599,127 @@ def add_provided_example(example_name):
     return traj_video_path, first_frame_path, provided_prompt, provided_seed
 
 
+def saved_render(history, key):
+    try:
+        return history.read(key)
+    except (OSError, ValueError) as error:
+        raise gr.Error("Select an available render. Refresh history if a file was moved.") from error
+
+
+def restore_render(history, key):
+    folder, record = saved_render(history, key)
+    settings = record.settings
+    if any(getattr(record, name) != value for name, value in model_recipe().items()):
+        raise gr.Error("Restart the editor with the saved model and guidance settings to reload this render.")
+    if (record.fps, record.num_frames, record.weight) != (8, 49, 1.0):
+        raise gr.Error("This render uses frame or trajectory settings unavailable in the editor.")
+    device = get_device()
+    if (settings.windowed and not supports_windows(device)) or (settings.int8 and device.type != "mps"):
+        raise gr.Error("This render needs the original Mac acceleration settings.")
+    shutil.copyfile(folder / "first_frame.png", first_frame_path)
+    shutil.copyfile(folder / "trajectory.mp4", traj_video_path)
+    clear_selection()
+    label = record.preset.title()
+    maximum = max(50, settings.steps, editor_settings(preset_name(model_args)).steps)
+    return [
+        first_frame_path, traj_video_path, [], None, record.prompt, record.seed,
+        gr.update(value=settings.steps, maximum=maximum),
+        settings.windowed, cache_label(settings), settings.cfg_cutoff, settings.int8,
+        label, ESTIMATES[label], gr.update(open=label == "Custom"),
+    ]
+
+
+def history_controls(history):
+    """Two independently selectable clips. Only the left selection edits the shot."""
+    def preview(key):
+        if not key:
+            return None, ""
+        folder, record = saved_render(history, key)
+        settings = record.settings
+        summary = " · ".join([
+            record.preset.title(), record.step_label, f"Seed {record.seed}",
+            f"Rendered in {duration(record.elapsed_seconds)}", record.device.upper(),
+        ])
+        options = " · ".join([
+            "Windowed attention" if settings.windowed else "Full attention",
+            "Cache off" if not settings.cache else f"{cache_label(settings)} cache",
+            "Guidance cutoff on" if settings.cfg_cutoff else "Guidance cutoff off",
+            "INT8" if settings.int8 else "BF16",
+        ])
+        return str(folder / "output.mp4"), (
+            f"<strong>{escape(summary)}</strong><br>{escape(options)}"
+            f'<p style="white-space:pre-wrap;overflow-wrap:anywhere">{escape(record.prompt)}</p>'
+        )
+
+    with gr.Row():
+        gr.Markdown("## Render history")
+        refresh = gr.Button("Refresh history", size="sm", scale=0)
+    note = gr.Markdown()
+    outputs = [note]
+    selectors = []
+    with gr.Column(visible=False) as gallery:
+        outputs.append(gallery)
+        with gr.Row():
+            for side, label in (("a", "Saved render"), ("b", "Compare with")):
+                with gr.Column():
+                    select = gr.Dropdown(choices=[], label=label, interactive=True, value=None)
+                    video = gr.Video(
+                        label=label, interactive=False, show_label=False,
+                        elem_id=f"history-{side}", include_audio=False,
+                    )
+                    details = gr.HTML()
+                    select.input(
+                        preview, inputs=select, outputs=[video, details], queue=False,
+                        api_name=False, show_progress="hidden", trigger_mode="always_last",
+                    )
+                    selectors.append(select)
+                    outputs.extend([select, video, details])
+        with gr.Row():
+            load = gr.Button("Load into editor")
+            rerun = gr.Button("Regenerate", variant="primary")
+            play = gr.Button("Play both from start")
+            pause = gr.Button("Pause both")
+        outputs.extend([play, pause])
+        for button, action in [
+            (play, "v.currentTime = 0; v.play();"),
+            (pause, "v.pause();"),
+        ]:
+            button.click(
+                fn=None, api_name=False,
+                js=f"""() => {{
+                    for (const v of document.querySelectorAll('#history-a video, #history-b video')) {{
+                        {action}
+                    }}
+                }}""",
+            )
+
+    def refresh_history():
+        choices = history.choices()
+        message = (
+            "Load or regenerate the **saved render**. Regenerating saves a new copy."
+            if choices else "Completed renders will appear here on this computer."
+        )
+        if len(choices) == 1:
+            message += " Save another render to compare the two."
+        values = [message, gr.update(visible=bool(choices))]
+        for index in range(2):
+            key = choices[index][1] if index < len(choices) else None
+            values.extend([gr.update(choices=choices, value=key), *preview(key)])
+        return [*values, gr.update(visible=len(choices) > 1), gr.update(visible=len(choices) > 1)]
+
+    refresh_options = {
+        "fn": refresh_history, "outputs": outputs, "api_name": False,
+        "queue": False, "show_progress": "hidden",
+    }
+    refresh.click(**refresh_options)
+    return selectors[0], load, rerun, refresh_options
+
+
 def main(args):
     global canvas_width, canvas_height
     canvas_width, canvas_height = 720, 480
+    local = args.get("server_name", "127.0.0.1") in ("127.0.0.1", "localhost", "::1")
+    history = RenderHistory(output_path) if local and not args.get("share") else None
 
     demo = gr.Blocks(css="""
         /* Keep the previous reading legible while the timer requests the next one. */
@@ -679,7 +837,7 @@ def main(args):
                         label="Seed",
                         visible=True,
                     )
-                    controls = render_controls()
+                    controls, preset, estimate, details = render_controls()
                     with gr.Row():
                         start = gr.Button("Generate", variant="primary")
                         cancel = gr.Button("Cancel", interactive=False)
@@ -690,6 +848,10 @@ def main(args):
                     gen_video = gr.Video(
                         value=None, label="Generated video", visible=True
                     )
+
+            if history:
+                selected, load, rerun, refresh_options = history_controls(history)
+                demo.load(**refresh_options)
 
             # traj examples
             with gr.Column():
@@ -743,11 +905,27 @@ def main(args):
             outputs=[vis_traj],
         )
 
-        def prepare():
-            return (
+        edit_fields = [
+            input_image, vis_traj, click_points, segment_flag, prompt, seed,
+            *controls, preset, estimate, details,
+        ]
+        history_actions = [load, rerun] if history else []
+        if history:
+            load.click(
+                lambda key: restore_render(history, key), inputs=selected, outputs=edit_fields,
+                api_name=False, scroll_to_output=True,
+            )
+
+        def prepare(evt: gr.EventData, key=None):
+            updates = (
+                restore_render(history, key) if history and evt.target == rerun
+                else [gr.skip() for _ in edit_fields]
+            )
+            return [
                 RenderProgress(), gr.Timer(2, active=True), gr.update(interactive=False),
                 gr.update(interactive=True), "Queued",
-            )
+                *[gr.update(interactive=False) for _ in history_actions], *updates,
+            ]
 
         def generate(
             prompt, seed, steps, windowed, denoising_cache, cfg_cutoff=False,
@@ -762,6 +940,7 @@ def main(args):
                     # Older API clients send the original checkbox boolean.
                     denoising_cache=CACHE_MODES.get(denoising_cache, denoising_cache),
                     cfg_cutoff=cfg_cutoff, int8_weights=int8_weights, job=job,
+                    save_history=history is not None,
                 )
             except RenderCancelled:
                 job.finish("Cancelled")
@@ -784,12 +963,15 @@ def main(args):
             return (
                 None, gr.Timer(active=False), gr.update(interactive=True),
                 gr.update(interactive=False), job.status() if job else "Render failed",
+                *[gr.update(interactive=True) for _ in history_actions],
             )
 
-        panel = [render_job, timer, start, cancel, status]
-        start.click(
-            prepare, outputs=panel, queue=False, api_name=False, show_progress="hidden",
-        ).then(
+        panel = [render_job, timer, start, cancel, status, *history_actions]
+        finished = gr.on(
+            triggers=[start.click, rerun.click] if history else [start.click],
+            fn=prepare, inputs=selected if history else None, outputs=[*panel, *edit_fields],
+            queue=False, api_name=False, show_progress="hidden",
+        ).success(
             fn=generate,
             api_name="model_run",
             inputs=[prompt, seed, *controls, render_job],
@@ -799,6 +981,8 @@ def main(args):
             finish, inputs=render_job, outputs=panel, queue=False, api_name=False,
             show_progress="hidden",
         )
+        if history:
+            finished.then(**refresh_options)
         timer.tick(
             lambda job: job.status() if job else gr.skip(),
             inputs=render_job, outputs=status, queue=False, api_name=False,
