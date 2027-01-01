@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 
 import cv2
 import gradio as gr
@@ -26,6 +27,7 @@ from render_presets import (
     render_settings,
     supports_windows,
 )
+from render_progress import BENCHMARK_SECONDS, RenderCancelled, RenderProgress, duration
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 
@@ -398,6 +400,12 @@ def render_controls():
              "with full attention and guidance. Faster modes may change motion and detail.",
         interactive=True,
     )
+    estimates = {
+        name.title(): f"**M4 Max reference** · {duration(seconds)} on a 64 GB Mac"
+        for name, seconds in BENCHMARK_SECONDS.items()
+    }
+    estimates["Custom"] = "Custom settings · Time estimates appear after the first step."
+    estimate = gr.Markdown(estimates[(selected or "custom").title()])
     steps = gr.Slider(
         minimum=1, maximum=max(50, defaults.steps), step=1,
         value=defaults.steps, label="Denoising steps", interactive=True,
@@ -433,20 +441,23 @@ def render_controls():
     for name in PRESETS:
         s = editor_settings(name)
         profiles[name.title()] = [s.steps, s.windowed, cache_label(s), s.cfg_cutoff, s.int8]
-    updates = {label: [*values, gr.skip()] for label, values in profiles.items()}
-    updates["Custom"] = [gr.skip() for _ in controls] + [gr.update(open=True)]
+    updates = {
+        label: [*values, gr.skip(), estimates[label]] for label, values in profiles.items()
+    }
+    updates["Custom"] = [gr.skip() for _ in controls] + [gr.update(open=True), estimates["Custom"]]
     preset.input(
-        fn=None, inputs=preset, outputs=[*controls, details], api_name=False,
+        fn=None, inputs=preset, outputs=[*controls, details, estimate], api_name=False,
         js=f"(label) => ({json.dumps(updates)})[label]",
     )
     gr.on(
         triggers=[control.input for control in controls],
-        fn=None, inputs=controls, outputs=preset, api_name=False,
+        fn=None, inputs=controls, outputs=[preset, estimate], api_name=False,
         js=f"""(...values) => {{
             const profiles = {json.dumps(profiles)};
-            return Object.keys(profiles).find(name =>
+            const label = Object.keys(profiles).find(name =>
                 profiles[name].every((v, i) => v === values[i])
             ) || "Custom";
+            return [label, ({json.dumps(estimates)})[label]];
         }}""",
     )
     return controls
@@ -454,7 +465,7 @@ def render_controls():
 
 def model_run(
     prompt, seed, steps=None, fps=8, num_frames=49, weight=1.0, *,
-    windowed=None, denoising_cache=None, cfg_cutoff=None, int8_weights=None,
+    windowed=None, denoising_cache=None, cfg_cutoff=None, int8_weights=None, job=None,
 ):
     global pipe, predictor
     if not os.path.isfile(traj_video_path):
@@ -467,6 +478,10 @@ def model_run(
         cfg_cutoff=defaults.cfg_cutoff if cfg_cutoff is None else cfg_cutoff,
         int8=defaults.int8 if int8_weights is None else int8_weights,
     )
+    device = get_device()
+    preset = matching_preset(settings)
+    job = job or RenderProgress()
+    job.start(device, preset)
     if pipe is None:
         predictor = None
         reclaim_memory(get_device())
@@ -474,6 +489,7 @@ def model_run(
             model_args, windowed_attention=settings.windowed, int8_weights=settings.int8
         )
 
+    job.update("Preparing inputs")
     if not os.path.exists(os.path.dirname(output_path)):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
     pipeline_args = {
@@ -488,36 +504,46 @@ def model_run(
         "controlnet_weights": float(weight),
     }
     print("Generating:", prompt)
-    device = get_device()
     separate_decode = device.type == "mps"
     try:
-        result = pipe(
-            **pipeline_args,
-            num_frames=num_frames,
-            num_inference_steps=settings.steps,
-            denoising_cache=settings.cache,
-            cfg_cutoff=settings.cfg_cutoff,
-            generator=torch.Generator().manual_seed(seed),
-            output_type="latent" if separate_decode else "np",
-            offload_after_inference=not (separate_decode and pipe.stream_controlnet),
-        )
+        with job.watch_blocks(pipe):
+            result = pipe(
+                **pipeline_args,
+                num_frames=num_frames,
+                num_inference_steps=settings.steps,
+                denoising_cache=settings.cache,
+                cfg_cutoff=settings.cfg_cutoff,
+                generator=torch.Generator().manual_seed(seed),
+                output_type="latent" if separate_decode else "np",
+                offload_after_inference=not (separate_decode and pipe.stream_controlnet),
+                report_progress=job.update,
+            )
     finally:
         if separate_decode:
             # Free the denoising models before decoding on unified memory.
             pipe = None
             reclaim_memory(device)
 
-    suffix = settings.suffix(matching_preset(settings))
+    suffix = settings.suffix(preset)
     stem, extension = os.path.splitext(output_path)
     video_path = f"{stem}{suffix}{extension}"
-    if separate_decode:
-        from decode_saved_latents import decode_with_cpu_fallback
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(video_path)) as temp:
+        pending = os.path.join(temp, "output.mp4")
+        if separate_decode:
+            from decode_saved_latents import decode_with_cpu_fallback
 
-        latents_path = f"samples/app/latents_{settings.steps}steps{suffix}.pt"
-        torch.save(result.frames.cpu(), latents_path)
-        decode_with_cpu_fallback(latents_path, video_path, fps=fps, device=device)
-    else:
-        export_to_video(result.frames[0], video_path, fps=fps)
+            job.update("Saving latents")
+            latents_path = os.path.join(
+                os.path.dirname(video_path), f"latents_{settings.steps}steps{suffix}.pt"
+            )
+            torch.save(result.frames.cpu(), latents_path)
+            decode_with_cpu_fallback(
+                latents_path, pending, fps=fps, device=device, report_progress=job.update
+            )
+        else:
+            job.update("Exporting MP4")
+            export_to_video(result.frames[0], pending, fps=fps)
+        job.publish(pending, video_path)
     return video_path
 
 
@@ -537,7 +563,22 @@ def main(args):
     global canvas_width, canvas_height
     canvas_width, canvas_height = 720, 480
 
-    demo = gr.Blocks()
+    demo = gr.Blocks(css="""
+        /* Keep the previous reading legible while the timer requests the next one. */
+        #render-status.pending, #render-status .pending { opacity: 1; }
+        #render-status progress {
+            display: block;
+            width: 100%;
+            height: 8px;
+            margin: 8px 0;
+            border: none;
+            border-radius: 4px;
+            overflow: hidden;
+            accent-color: var(--color-accent);
+        }
+        #render-status progress::-webkit-progress-bar { background: var(--border-color-primary); }
+        #render-status progress::-webkit-progress-value { background: var(--color-accent); }
+    """)
     with demo:
         gr.Markdown(
             """
@@ -639,10 +680,15 @@ def main(args):
                         visible=True,
                     )
                     controls = render_controls()
-                    start = gr.Button(value="Generate", visible=True)
+                    with gr.Row():
+                        start = gr.Button("Generate", variant="primary")
+                        cancel = gr.Button("Cancel", interactive=False)
+                    status = gr.HTML(elem_id="render-status")
+                    timer = gr.Timer(2, active=False)
+                    render_job = gr.State()
                 with gr.Column():
                     gen_video = gr.Video(
-                        value=None, label="Generate Video", visible=True
+                        value=None, label="Generated video", visible=True
                     )
 
             # traj examples
@@ -697,22 +743,70 @@ def main(args):
             outputs=[vis_traj],
         )
 
-        def generate(
-            prompt, seed, steps, windowed, denoising_cache, cfg_cutoff=False, int8_weights=False
-        ):
-            return model_run(
-                prompt, seed, steps, windowed=windowed,
-                # Older API clients send the original checkbox boolean.
-                denoising_cache=CACHE_MODES.get(denoising_cache, denoising_cache),
-                cfg_cutoff=cfg_cutoff,
-                int8_weights=int8_weights,
+        def prepare():
+            return (
+                RenderProgress(), gr.Timer(2, active=True), gr.update(interactive=False),
+                gr.update(interactive=True), "Queued",
             )
 
+        def generate(
+            prompt, seed, steps, windowed, denoising_cache, cfg_cutoff=False,
+            int8_weights=False, job=None,
+        ):
+            global pipe
+            # API calls can enter directly without the editor's prepare event.
+            job = job or RenderProgress()
+            try:
+                return model_run(
+                    prompt, seed, steps, windowed=windowed,
+                    # Older API clients send the original checkbox boolean.
+                    denoising_cache=CACHE_MODES.get(denoising_cache, denoising_cache),
+                    cfg_cutoff=cfg_cutoff, int8_weights=int8_weights, job=job,
+                )
+            except RenderCancelled:
+                job.finish("Cancelled")
+            except Exception:
+                job.finish("Render failed")
+                pipe = None
+                raise
+            # Once the traceback is gone, discard any partially offloaded pipeline.
+            pipe = None
+            reclaim_memory(get_device())
+            return gr.skip()
+
+        def stop(job):
+            if job is not None:
+                job.cancel()
+                return gr.update(interactive=False), job.status()
+            return gr.skip(), gr.skip()
+
+        def finish(job):
+            return (
+                None, gr.Timer(active=False), gr.update(interactive=True),
+                gr.update(interactive=False), job.status() if job else "Render failed",
+            )
+
+        panel = [render_job, timer, start, cancel, status]
         start.click(
+            prepare, outputs=panel, queue=False, api_name=False, show_progress="hidden",
+        ).then(
             fn=generate,
             api_name="model_run",
-            inputs=[prompt, seed, *controls],
+            inputs=[prompt, seed, *controls, render_job],
             outputs=gen_video,
+            concurrency_limit=1, show_progress="hidden",
+        ).then(
+            finish, inputs=render_job, outputs=panel, queue=False, api_name=False,
+            show_progress="hidden",
+        )
+        timer.tick(
+            lambda job: job.status() if job else gr.skip(),
+            inputs=render_job, outputs=status, queue=False, api_name=False,
+            show_progress="hidden",
+        )
+        cancel.click(
+            stop, inputs=render_job, outputs=[cancel, status], queue=False,
+            api_name=False, show_progress="hidden",
         )
         gr.Markdown(article)
 

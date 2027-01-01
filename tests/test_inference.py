@@ -126,15 +126,18 @@ class InferenceTests(unittest.TestCase):
     @patch("decode_saved_latents.decode_latents_file")
     def test_decode_retries_only_mps_memory_failures(self, decode, reclaim):
         mps = torch.device("mps")
+        report = Mock()
         decode.side_effect = [RuntimeError("MPS backend out of memory"), "clip.mp4"]
         result = decode_saved_latents.decode_with_cpu_fallback(
-            "in.pt", "clip.mp4", device=mps
+            "in.pt", "clip.mp4", device=mps, report_progress=report
         )
         self.assertEqual(result, "clip.mp4")
         reclaim.assert_called_once_with(mps)
         self.assertEqual(
             [c.kwargs["device"].type for c in decode.call_args_list], ["mps", "cpu"]
         )
+        for call in decode.call_args_list:
+            self.assertIs(call.kwargs["report_progress"], report)
         for device, message in [
             (mps, "invalid tensor"),
             (torch.device("cpu"), "out of memory"),

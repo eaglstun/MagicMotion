@@ -181,6 +181,14 @@ The editor and CSV scripts also accept `MAGICMOTION_PRESET=balanced`. A command-
 
 Preset outputs use `_preview`, `_balanced` or `_quality` so trying another preset keeps the previous clip. Explicit latent paths stay unchanged. For a quick two-step check, try `bash run_mask_mps.sh 2`.
 
+#### Monitor or cancel a render
+
+Selecting a preset in the editor shows its measured time on a 64 GB M4 Max. Click **Generate** to follow the current stage, denoising step and elapsed time. After the first step, the editor estimates the remaining denoising time from the average step duration. The estimate can change as the cache skips work or guidance ends. Decoding and MP4 export follow denoising.
+
+The panel shows sampled MPS driver allocation on Mac or PyTorch tensor allocation on CUDA. Click **Cancel** to stop at the next model block or stage boundary. Loading and decoding may need to finish their current operation first. The editor keeps the last completed MP4 and enables **Generate** again after cleanup.
+
+On MPS the editor waits for Metal every four denoising blocks to keep **Cancel** responsive. This can add time to a render. The command-line benchmarks below run without those waits.
+
 #### Render timings
 
 **Preset benchmarks.** We ran each preset once on a 64 GB M4 Max using the same stage 2 unicorn image, rightward trajectory, prompt and seed (18). All three used BF16 weights and streaming. Times include model loading, denoising, a separate VAE decode and MP4 export. Memory is the highest sampled MPS driver allocation.
