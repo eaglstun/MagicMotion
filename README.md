@@ -189,6 +189,17 @@ The panel shows sampled MPS driver allocation on Mac or PyTorch tensor allocatio
 
 On MPS the editor waits for Metal every four denoising blocks to keep **Cancel** responsive. This can add time to a render. The command-line benchmarks below run without those waits.
 
+#### Render history
+
+The local editor saves each new completed render under `samples/app/history/`. Each folder holds the MP4, starting image, trajectory video and a `render.json` file with the prompt, seed, preset, individual settings, model references and elapsed time. Your usual latest-output filenames still work. Cancelled and failed runs stay out of history.
+
+In **Render history**, choose a **Saved render** and a second clip under **Compare with**. Use **Play both from start** and **Pause both** to compare their motion.
+
+- **Load into editor** restores the saved image, trajectory, prompt, seed and render controls for editing. The trajectory is a finished video. To draw a different path, select the object again in step 1.
+- **Regenerate** loads the saved render and starts a new run in one click. The original stays in history. Use the same model files and guidance settings. Results can vary across hardware and software versions.
+
+History survives restarts and has no automatic expiry. To reclaim space, remove individual render folders and click **Refresh history**. The editor disables history on shared links and non-loopback servers. CLI renders and older clips without saved settings do not appear here.
+
 #### Render timings
 
 **Preset benchmarks.** We ran each preset once on a 64 GB M4 Max using the same stage 2 unicorn image, rightward trajectory, prompt and seed (18). All three used BF16 weights and streaming. Times include model loading, denoising, a separate VAE decode and MP4 export. Memory is the highest sampled MPS driver allocation.
